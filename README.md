@@ -1,80 +1,83 @@
 <div align="center">
-  <h1>🎬 BabaClutch VAD Auto-Cutter v2.0</h1>
-  <p><strong>Yapay Zeka Destekli Otomatik Video Ses Kesme Aracı</strong></p>
+  <h1>🎬 AutoCutter v2.0</h1>
+  <p><strong>Autonomous AI Audio Processing & Silence Removal Architecture</strong></p>
 </div>
 
 <br/>
 
-## 🚀 Proje Hakkında
+## 🚀 The System
 
-**BabaClutch VAD Auto-Cutter**, saatler süren videoları ve yayınları editlemekle uğraşan kurgucuların, içerik üreticilerinin ve yayıncıların hayatını kurtaran, Python tabanlı bir otomasyon aracıdır.
+**AutoCutter** is not a basic video editor script. It is an autonomous audio processing system designed to analyze multi-track environments, isolate human speech using machine learning, and programmatically generate an Edit Decision List (EDL) for immediate jump-cut execution in NLEs like DaVinci Resolve.
 
-Videolarınızın "sessiz" ve "ölü" kısımlarını saniyeler içinde **Yapay Zeka (Silero VAD)** ile tespit eder. Sonuç olarak size DaVinci Resolve, Premiere Pro gibi programlara saniyeler içinde aktarabileceğiniz, otomatik olarak kırpılmış bir **EDL (Edit Decision List)** dosyası sunar.
+I build systems that save time at scale. If you're manually cutting silence out of podcasts or multi-mic setups, you're doing it wrong. Let the AI do the cognitive work.
 
-> "Artık jump-cut yaparken saatlerinizi harcamanıza gerek yok. Bırakın yapay zeka sizin yerinize dinlesin."
-
----
-
-## ✨ Özellikler
-
-- 🎙️ **Dinamik Çoklu Kanal Desteği:** Videonuzdaki istediğiniz kadar mikrofonu/ses izini ayırabilir ve eşzamanlı olarak yapay zekaya dinletebilirsiniz.
-- 🤖 **Silero VAD Yapay Zeka Entegrasyonu:** Gelişmiş PyTorch modelleri ile kusursuz "insan sesi" tespiti.
-- 🎧 **Dahili Ses Önizleme (Dinle Butonu):** Hangi ses izinin kime ait olduğunu bulmak için arayüzden çıkmadan sesin ilk 10 saniyesini dinleyebilirsiniz.
-- ⚙️ **Esnek Parametreler:** 
-  - **Margin:** Konuşmanın robotik kesilmemesi için ayarlanabilir nefes/güvenlik payı.
-  - **Threshold:** Mikrofonunuzun gürültüsüne göre ayarlanabilen ses tanıma hassasiyeti.
-- 📝 **Otomatik EDL Üretimi:** Üretilen dosyayı tek tıkla montaj programınıza aktarın.
+> *Stop cutting dead air by hand. Build pipelines that do it for you.*
 
 ---
 
-## 🛠️ Kurulum
+## ⚙️ Core Architecture & Features
 
-Projeyi yerel bilgisayarınızda çalıştırmak için aşağıdaki adımları izleyin:
+### 🧠 Multi-Track Cognitive Engine
+Unlike standard VAD scripts, AutoCutter allows for dynamic **N-track analysis**. It simultaneously extracts and processes multiple microphone tracks, merging timestamps using an intelligent OR-logic buffer.
 
-### 1. Gereksinimler
-Sisteminizde [Python 3.8+](https://www.python.org/downloads/) ve [FFmpeg](https://ffmpeg.org/download.html) yüklü, ve PATH ortam değişkenine ekli olmalıdır.
+### 🤖 AI Engine (Silero VAD)
+Powered by PyTorch and the industry-standard Silero VAD (Voice Activity Detection) model, the system detects human speech at a sub-millisecond level, filtering out background noise, keyboard clicks, and breathing.
 
-### 2. Projeyi İndirin
+### 🎧 In-App Audio Orchestration
+Built-in async `ffplay` preview threads allow you to listen to track clusters dynamically within the GUI without freezing the main event loop.
+
+### 🛠️ Configurable Heuristics
+- **Threshold Buffer:** Fine-tune the AI's confidence levels (0.0 - 1.0) to filter out whispers or aggressive noise.
+- **Margin Protection:** Protects natural pacing by adding dynamic padding around speech blocks, preventing robotic jump-cuts.
+- **EDL Pipeline:** Zero re-encoding. The output is a highly precise EDL file that imports directly into DaVinci Resolve, structuring the timeline instantly.
+
+---
+
+## 🛠️ Installation & Deployment
+
+Built for zero-friction deployment. Ensure you have [Python 3.8+](https://www.python.org/) and [FFmpeg](https://ffmpeg.org/download.html) in your system's PATH.
+
+### 1. Clone the Ecosystem
 ```bash
-git clone https://github.com/oguzemirtopuz/BabaClutch-AutoCutter.git
-cd BabaClutch-AutoCutter
+git clone https://github.com/oguzemirtopuz/AutoCutter.git
+cd AutoCutter
 ```
 
-### 3. Kütüphaneleri Yükleyin
+### 2. Install Dependencies
 ```bash
 pip install -r requirements.txt
 ```
 
 ---
 
-## 💡 Kullanım
+## 💻 Execution
 
-Programı çalıştırmak çok basit:
+Run the autonomous GUI:
 
 ```bash
 python main.py
 ```
 
-1. **MKV Dosyanızı Seçin:** `Seç & Tara` butonu ile videonuzu yükleyin.
-2. **Kanalları Ayarlayın:** İlgili ses izlerini bulun, "Dinle" butonu ile kimin konuştuğunu doğrulayın ve kanal isimlerini girin.
-3. **Parametreleri Girin:** Videonuzun FPS değerini yazın. Margin ve Threshold değerlerini kendi tarzınıza göre ayarlayın (Varsayılanlar çoğu zaman en iyisidir).
-4. **Analizi Başlatın:** "Analiz Et & EDL Üret" tuşuna basın.
-5. **DaVinci Resolve'a Aktarın:** 
-   * DaVinci'yi açın.
-   * `File > Import > Timeline > EDL` yolunu izleyerek oluşturulan `.edl` dosyasını seçin.
+1. **Input:** Load your master MKV container.
+2. **Channel Mapping:** Add as many tracks as your architecture demands. Use the preview module to verify microphone inputs.
+3. **Thresholding:** Adjust the FPS, Margin, and VAD Threshold based on your specific audio environment.
+4. **Compile:** Execute the analysis. The system processes the nodes and compiles your EDL.
+5. **NLE Import:** In DaVinci Resolve: `File > Import > Timeline > EDL`.
 
 ---
 
-## 🤝 Katkıda Bulunma (Contributing)
-1. Bu depoyu (repository) Fork'layın.
-2. Yeni bir özellik dalı (branch) oluşturun: `git checkout -b ozellik/YeniGelistirme`
-3. Değişikliklerinizi yapın ve kaydedin (commit): `git commit -m 'Harika bir özellik eklendi'`
-4. Dalınızı gönderin (push): `git push origin ozellik/YeniGelistirme`
-5. Bir Pull Request açın.
+## 🤝 System Integration & Contribution
+If you want to optimize the AST merging algorithms, upgrade the UI to React/Electron, or swap Silero for another neural engine, contributions are welcome.
+
+1. Fork the architecture.
+2. Create a feature branch: `git checkout -b feature/Optimization`
+3. Commit the logic: `git commit -m 'Optimized timestamp merging'`
+4. Push to the grid: `git push origin feature/Optimization`
+5. Open a Pull Request.
 
 ---
 
 <div align="center">
   <br/>
-  <b>Developed with ❤️ by <a href="https://github.com/oguzemirtopuz">Oğuz Emir Topuz</a></b>
+  <b>Engineered with precision by <a href="https://github.com/oguzemirtopuz">Oğuz Emir Topuz</a></b>
 </div>

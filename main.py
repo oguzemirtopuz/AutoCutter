@@ -1,5 +1,5 @@
 """
-BabaClutch VAD Auto-Cutter v2.0
+AutoCutter v2.0
 --------------------------------
 MKV dosyasından track'leri otomatik ayırır,
 Silero VAD ile konuşma anlarını tespit eder,
@@ -106,7 +106,7 @@ def write_edl(intervals, video_filename, output_path, fps=60):
     clip_name = os.path.basename(video_filename)
     record_tc = 0.0
     with open(output_path, "w", encoding="utf-8") as f:
-        f.write("TITLE: BabaClutch_AutoCut\n")
+        f.write("TITLE: AutoCutter\n")
         f.write("FCM: NON-DROP FRAME\n\n")
         for i, (start, end) in enumerate(intervals, 1):
             duration = end - start
@@ -125,7 +125,7 @@ def write_edl(intervals, video_filename, output_path, fps=60):
 class VadApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("BabaClutch VAD Auto-Cutter v2.0")
+        self.root.title("AutoCutter v2.0")
         self.root.geometry("800x700")
         self.root.configure(bg="#1a1a2e")
         self.root.resizable(False, False)
@@ -146,7 +146,7 @@ class VadApp:
         header_frame = tk.Frame(self.root, bg="#1a1a2e")
         header_frame.pack(fill="x", pady=(18, 2), padx=20)
         
-        tk.Label(header_frame, text="🎬 BabaClutch VAD Auto-Cutter v2.0",
+        tk.Label(header_frame, text="🎬 AutoCutter v2.0",
                  font=("Segoe UI", 16, "bold"),
                  bg="#1a1a2e", fg="#e94560").pack(side="left")
                  
