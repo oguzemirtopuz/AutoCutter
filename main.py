@@ -512,8 +512,36 @@ class VadApp:
 if __name__ == "__main__":
     missing = check_dependencies()
     if missing:
-        print(f"Eksik: {', '.join(missing)}")
-        print("pip install torch torchaudio==2.8.0")
+        msg_title = "Eksik Bileşen Hatası / Missing Dependencies"
+        msg_text = "Uygulamanın çalışabilmesi için bazı eksik bileşenler bulundu:\n\n"
+        for item in missing:
+            msg_text += f"❌ {item}\n"
+        
+        msg_text += "\n💡 Çözüm Adımları:\n"
+        if "torch" in missing or "torchaudio" in missing:
+            msg_text += "1. Terminali / Komut İstemi'ni (CMD) açın.\n"
+            msg_text += "2. Şu komutu yazarak gerekli kütüphaneleri kurun:\n"
+            msg_text += "   pip install -r requirements.txt\n"
+            msg_text += "   (veya: pip install torch torchaudio)\n\n"
+        
+        if any("ffmpeg" in item for item in missing):
+            msg_text += "3. FFmpeg programının bilgisayarınızda yüklü ve PATH ortam değişkenine ekli olduğundan emin olun.\n"
+        
+        print("\n" + "="*50)
+        print(msg_text)
+        print("="*50)
+        
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            root = tk.Tk()
+            root.withdraw()  # Ana pencereyi gizle
+            messagebox.showerror(msg_title, msg_text)
+            root.destroy()
+        except Exception:
+            pass
+            
+        input("\nKapatmak için Enter tuşuna basın... (Press Enter to close...)")
         sys.exit(1)
 
     root = tk.Tk()
