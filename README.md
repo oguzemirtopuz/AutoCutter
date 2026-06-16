@@ -35,7 +35,7 @@ Built-in async `ffplay` preview threads allow you to listen to track clusters dy
 
 ## 🛠️ Installation & Deployment
 
-Built for zero-friction deployment. Ensure you have [Python 3.8+](https://www.python.org/) and [FFmpeg](https://ffmpeg.org/download.html) in your system's PATH.
+Built for zero-friction deployment. Ensure you have [Python 3.8+](https://www.python.org/) installed.
 
 ### 1. Clone the Ecosystem
 ```bash
@@ -43,7 +43,32 @@ git clone https://github.com/oguzemirtopuz/AutoCutter.git
 cd AutoCutter
 ```
 
-### 2. Install Dependencies
+### 2. Install FFmpeg (Required)
+The system requires `ffmpeg`, `ffprobe`, and `ffplay` to extract tracks, analyze waveforms, and stream previews.
+
+#### Option A: Windows (Automatic - Recommended)
+Open **Command Prompt (CMD)** or **PowerShell** and run:
+```bash
+winget install Gyan.FFmpeg
+```
+*Note: Restart your terminal/editor after the installation finishes to apply the system PATH changes.*
+
+#### Option B: Windows (Manual - No System Settings Modified)
+1. Download the essentials archive from [Gyan.dev](https://www.gyan.dev/ffmpeg/builds/ffmpeg-git-essentials.7z).
+2. Extract the files, go to the `bin/` folder, and copy `ffmpeg.exe`, `ffprobe.exe`, and `ffplay.exe`.
+3. Paste these three `.exe` files directly into the root directory of this project (next to `main.py`).
+
+#### Option C: macOS / Linux
+Install via your system's package manager:
+```bash
+# macOS (Homebrew)
+brew install ffmpeg
+
+# Ubuntu / Debian
+sudo apt update && sudo apt install ffmpeg
+```
+
+### 3. Install Python Dependencies
 ```bash
 pip install -r requirements.txt
 ```
