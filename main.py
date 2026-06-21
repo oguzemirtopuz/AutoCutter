@@ -441,12 +441,39 @@ class VadApp:
             import torch
 
             upd("Silero VAD modeli yükleniyor...")
-            model, utils = torch.hub.load(
-                repo_or_dir='snakers4/silero-vad',
-                model='silero_vad',
-                force_reload=False,
-                trust_repo=True
-            )
+            
+            # Local cache directory check
+            cache_dir = os.path.join(os.path.expanduser('~'), '.cache', 'torch', 'hub', 'snakers4_silero-vad_master')
+            loaded_locally = False
+            if os.path.exists(cache_dir):
+                try:
+                    model, utils = torch.hub.load(
+                        repo_or_dir=cache_dir,
+                        model='silero_vad',
+                        source='local',
+                        trust_repo=True
+                    )
+                    loaded_locally = True
+                    upd("Model yerel önbellekten (cache) başarıyla yüklendi.")
+                except Exception as local_err:
+                    upd(f"Yerel önbellek yüklenemedi: {local_err}. İnternetten yükleniyor...")
+
+            if not loaded_locally:
+                try:
+                    model, utils = torch.hub.load(
+                        repo_or_dir='snakers4/silero-vad',
+                        model='silero_vad',
+                        force_reload=False,
+                        trust_repo=True
+                    )
+                except TypeError:
+                    # trust_repo is not supported in older torch versions
+                    model, utils = torch.hub.load(
+                        repo_or_dir='snakers4/silero-vad',
+                        model='silero_vad',
+                        force_reload=False
+                    )
+
             (get_speech_timestamps, _, read_audio, _, _) = utils
 
             all_ts = []
@@ -493,7 +520,9 @@ class VadApp:
             self.root.after(0, self._done)
 
         except Exception as e:
-            self.root.after(0, lambda: self._error(str(e)))
+            import traceback
+            tb = traceback.format_exc()
+            self.root.after(0, lambda: self._error(str(e), tb))
 
     def _done(self):
         self.progress.stop()
@@ -501,12 +530,14 @@ class VadApp:
         self._set_status("✅ EDL hazır! DaVinci: File > Import > Timeline > EDL", "#4ecca3")
         self._log("\n✅ Tamamlandı! DaVinci'de File > Import > Timeline > EDL ile aç.")
 
-    def _error(self, msg):
+    def _error(self, msg, tb=""):
         self.progress.stop()
         self.btn.config(state="normal")
         self._set_status(f"❌ Hata: {msg}", "#e94560")
         self._log(f"\n❌ Hata: {msg}")
-        messagebox.showerror("Hata", msg)
+        if tb:
+            self._log(tb)
+        messagebox.showerror("Hata", f"{msg}\n\nDetaylar log penceresindedir.")
 
 
 if __name__ == "__main__":
