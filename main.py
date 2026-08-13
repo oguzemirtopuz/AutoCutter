@@ -3,7 +3,8 @@ AutoCutter v2.0
 --------------------------------
 MKV dosyasından track'leri otomatik ayırır,
 Silero VAD ile konuşma anlarını tespit eder,
-DaVinci Resolve için EDL üretir.
+DaVinci Resolve için FCPXML (veya EDL) üretir.
+Düşük enerjili (sıkıcı) klipler FCPXML'de gri renk ile işaretlenir.
 
 Kurulum (bir kez):
     pip install torch torchaudio==2.8.0
@@ -18,6 +19,12 @@ import sys
 import subprocess
 import json
 import tempfile
+import math
+import wave
+import struct
+import uuid
+import xml.etree.ElementTree as ET
+from xml.dom import minidom
 
 
 def check_dependencies():
@@ -102,13 +109,64 @@ def merge_intervals(ts_list, sample_rate=16000, margin_sec=0.5):
     return merged
 
 
-def write_edl(intervals, video_filename, output_path, fps=60):
+def calculate_clip_energy(wav_path, start_sec, end_sec):
+    """
+    Belirtilen WAV dosyasının [start_sec, end_sec] aralığındaki
+    RMS ses enerjisini hesaplar (0.0 - 1.0 arası normalize edilmiş).
+    Yüksek RMS = yüksek ses/heyecan, Düşük RMS = sessiz/sıkıcı an.
+    """
+    try:
+        with wave.open(wav_path, 'r') as wf:
+            sample_rate = wf.getframerate()
+            n_channels  = wf.getnchannels()
+            sampwidth   = wf.getsampwidth()
+
+            start_frame = int(start_sec * sample_rate)
+            end_frame   = int(end_sec   * sample_rate)
+            n_frames    = end_frame - start_frame
+
+            if n_frames <= 0:
+                return 0.0
+
+            wf.setpos(start_frame)
+            raw = wf.readframes(n_frames)
+
+        # 16-bit PCM varsayımı (extract_track ile 16000Hz mono WAV üretiyoruz)
+        if sampwidth == 2:
+            fmt = f"<{len(raw) // 2}h"
+            samples = struct.unpack(fmt, raw)
+            max_val = 32768.0
+        elif sampwidth == 1:
+            fmt = f"<{len(raw)}B"
+            samples = [s - 128 for s in struct.unpack(fmt, raw)]
+            max_val = 128.0
+        else:
+            return 0.0
+
+        if len(samples) == 0:
+            return 0.0
+
+        # RMS hesapla ve normalize et
+        rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+        normalized = min(rms / max_val, 1.0)
+        return normalized
+
+    except Exception:
+        return 0.0
+
+
+def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_threshold=0.02, do_grey=False, delete_low_energy=False):
     clip_name = os.path.basename(video_filename)
     record_tc = 0.0
+    markers = []
+    
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("TITLE: AutoCutter\n")
         f.write("FCM: NON-DROP FRAME\n\n")
-        for i, (start, end) in enumerate(intervals, 1):
+        for i, ((start, end), energy) in enumerate(zip(intervals, energies), 1):
+            if do_grey and delete_low_energy and energy < energy_threshold:
+                continue
+                
             duration = end - start
             if duration <= 0:
                 continue
@@ -116,28 +174,180 @@ def write_edl(intervals, video_filename, output_path, fps=60):
             src_out = format_tc(end,   fps)
             rec_in  = format_tc(record_tc, fps)
             rec_out = format_tc(record_tc + duration, fps)
-            f.write(f"{i:03d}  AX       V     C        "
+            f.write(f"{i:03d}  AX       B     C        "
                     f"{src_in} {src_out} {rec_in} {rec_out}\n")
             f.write(f"* FROM CLIP NAME: {clip_name}\n\n")
+            
+            if do_grey and not delete_low_energy and energy < energy_threshold:
+                markers.append(rec_in)
+                
             record_tc += duration
+
+    # Eger marker modu seciliyse, her marker icin ayri bir EDL event'i olustur
+    if do_grey and not delete_low_energy and markers:
+        marker_path = output_path.replace(".edl", "_MARKERS.edl")
+        with open(marker_path, "w", encoding="utf-8") as fm:
+            fm.write("TITLE: AutoCutter_Markers\n")
+            fm.write("FCM: NON-DROP FRAME\n\n")
+            for idx, m_tc in enumerate(markers, 1):
+                # Her marker kendi EDL event'ine sahip olmali, yoksa DaVinci hepsini tek marker yapar
+                fm.write(f"{idx:03d}  AX       V     C        {m_tc} {m_tc} {m_tc} {m_tc}\n")
+                fm.write(f"* LOC: {m_tc} BLUE Dusuk Enerji\n\n")
+
+
+def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
+                 energy_threshold=0.02):
+    """
+    DaVinci Resolve'un okuyabileceği FCPXML v1.9 dosyası üretir.
+    Düşük enerjili klipler 'Gri' (label rengi: label-11) ile işaretlenir.
+    Yüksek enerjili klipler işaretsiz (normal) kalır.
+
+    DaVinci Resolve renk etiketleri:
+      label-1  = Kırmızı
+      label-2  = Turuncu
+      label-3  = Sarı
+      label-4  = Açık Yeşil
+      label-5  = Koyu Yeşil
+      label-6  = Koyu Çiçek
+      label-7  = Pembe
+      label-8  = Bej
+      label-9  = Mavi
+      label-10 = Mor
+      label-11 = Gri
+    """
+    clip_name  = os.path.basename(video_path)
+    fps_int    = int(fps)
+    fps_str    = str(fps_int)
+
+    # Toplam süre (saniye)
+    total_dur = sum(max(0, e - s) for s, e in intervals)
+    total_frames = int(round(total_dur * fps))
+
+    def sec_to_frames(sec):
+        return int(round(sec * fps))
+
+    root = ET.Element("fcpxml", version="1.5")
+
+    # Resources
+    resources = ET.SubElement(root, "resources")
+
+    # Format tanımı
+    fmt_id = "r1"
+    ET.SubElement(resources, "format",
+                  id=fmt_id,
+                  name=f"FFVideoFormat{fps_int}p",
+                  frameDuration=f"1/{fps_str}s",
+                  width="1920",
+                  height="1080")
+
+    # Asset tanımı (ana video dosyası)
+    asset_id  = "r2"
+    asset_uid = uuid.uuid4().hex.upper()
+    # Video süresini ffprobe ile almaya çalış, yoksa büyük bir değer koy
+    try:
+        probe_cmd = [
+            "ffprobe", "-v", "quiet",
+            "-print_format", "json",
+            "-show_format",
+            video_path
+        ]
+        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True)
+        probe_data   = json.loads(probe_result.stdout)
+        video_dur_sec = float(probe_data["format"]["duration"])
+    except Exception:
+        video_dur_sec = 3600.0  # Fallback: 1 saat
+
+    video_dur_frames = int(round(video_dur_sec * fps))
+
+    asset = ET.SubElement(resources, "asset",
+                          id=asset_id,
+                          name=clip_name,
+                          uid=asset_uid,
+                          start="0s",
+                          duration=f"{video_dur_frames}/{fps_str}s",
+                          hasVideo="1",
+                          hasAudio="1",
+                          audioSources="1",
+                          audioChannels="2",
+                          audioRate="48000")
+    video_src = "file://localhost/" + video_path.replace("\\", "/")
+    ET.SubElement(asset, "media-rep",
+                  kind="original-media",
+                  src=video_src)
+
+    # Library > Event > Project > Sequence > Spine
+    library    = ET.SubElement(root, "library")
+    event      = ET.SubElement(library, "event", name="AutoCutter Export")
+    project    = ET.SubElement(event, "project", name="AutoCutter")
+    sequence   = ET.SubElement(project, "sequence",
+                               duration=f"{total_frames}/{fps_str}s",
+                               format=fmt_id,
+                               tcStart="0s",
+                               tcFormat="NDF",
+                               audioLayout="stereo",
+                               audioRate="48k")
+    spine      = ET.SubElement(sequence, "spine")
+
+    # Her klibi spine'a ekle
+    record_frames = 0
+    for i, ((start, end), energy) in enumerate(zip(intervals, energies)):
+        duration = end - start
+        if duration <= 0:
+            continue
+
+        src_start_frames = sec_to_frames(start)
+        src_dur_frames   = sec_to_frames(duration)
+        rec_start_frames = record_frames
+
+        clip_attrs = {
+            "name": clip_name,
+            "ref":  asset_id,
+            "offset": f"{rec_start_frames}/{fps_str}s",
+            "start":  f"{src_start_frames}/{fps_str}s",
+            "duration": f"{src_dur_frames}/{fps_str}s",
+        }
+
+        # Düşük enerji ise marker ekle (DaVinci Resolve marker'ları okur)
+        clip = ET.SubElement(spine, "clip", **clip_attrs)
+        if energy < energy_threshold:
+            ET.SubElement(clip, "marker",
+                          start=f"{src_start_frames}/{fps_str}s",
+                          duration=f"{src_dur_frames}/{fps_str}s",
+                          value="Düşük Enerji (İncele)",
+                          note="AutoCutter")
+        record_frames += src_dur_frames
+
+    # XML'i formatla ve yaz
+    xml_str = ET.tostring(root, encoding="unicode", xml_declaration=False)
+    dom     = minidom.parseString(xml_str)
+    pretty  = dom.toprettyxml(indent="    ", encoding="utf-8")
+
+    # minidom'un eklediği ilk satırı (<?xml...?>) koru ama DOCTYPE ekle
+    lines = pretty.decode("utf-8").split("\n")
+    # FCPXML için DOCTYPE gerekmiyor ama versiyon satırını düzelt
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+        f.write('<!DOCTYPE fcpxml>\n')
+        f.write("\n".join(lines[1:]))  # minidom'un xml satırını atla
 
 
 class VadApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AutoCutter v2.0")
-        self.root.geometry("800x700")
+        self.root.geometry("820x780")
         self.root.configure(bg="#1a1a2e")
         self.root.resizable(False, False)
 
-        self.mkv_path   = tk.StringVar(value="")
-        self.fps_var    = tk.StringVar(value="60")
-        self.margin_var = tk.StringVar(value="0.5")
-        self.thresh_var = tk.StringVar(value="0.4")
-        self.tracks     = []
-        
-        # Track rows: list of dicts {"frame": tk.Frame, "name_var": tk.StringVar, "track_var": tk.StringVar}
-        self.track_rows = []
+        self.mkv_path    = tk.StringVar(value="")
+        self.fps_var     = tk.StringVar(value="60")
+        self.margin_var  = tk.StringVar(value="0.5")
+        self.thresh_var  = tk.StringVar(value="0.4")
+        self.grey_var    = tk.BooleanVar(value=True)   # Gri işaretleme aktif mi?
+        self.tracks      = []
+
+        # Track rows: list of dicts {frame, name_var, track_var, combo}
+        self.track_rows  = []
 
         self._build_ui()
 
@@ -145,11 +355,11 @@ class VadApp:
         # Header area
         header_frame = tk.Frame(self.root, bg="#1a1a2e")
         header_frame.pack(fill="x", pady=(18, 2), padx=20)
-        
+
         tk.Label(header_frame, text="🎬 AutoCutter v2.0",
                  font=("Segoe UI", 16, "bold"),
                  bg="#1a1a2e", fg="#e94560").pack(side="left")
-                 
+
         info_btn = tk.Button(header_frame, text="ℹ️ Bilgi",
                              font=("Segoe UI", 9, "bold"),
                              bg="#4ecca3", fg="black", relief="flat",
@@ -163,7 +373,7 @@ class VadApp:
         # MKV seçimi
         mkv_frame = tk.Frame(self.root, bg="#16213e", pady=10, padx=14)
         mkv_frame.pack(fill="x", padx=20)
-        tk.Label(mkv_frame, text="📁 MKV Dosyası:",
+        tk.Label(mkv_frame, text="📁 Dosya:",
                  font=("Segoe UI", 9), bg="#16213e", fg="#aaa",
                  width=18, anchor="w").pack(side="left")
         tk.Label(mkv_frame, textvariable=self.mkv_path,
@@ -178,24 +388,22 @@ class VadApp:
         # Kanallar (Dynamic)
         channels_container = tk.Frame(self.root, bg="#16213e", pady=10, padx=14)
         channels_container.pack(fill="x", padx=20, pady=(4, 0))
-        
+
         ch_header = tk.Frame(channels_container, bg="#16213e")
         ch_header.pack(fill="x")
-        
+
         tk.Label(ch_header, text="🎙 Ses Kanalları:",
                  font=("Segoe UI", 10, "bold"), bg="#16213e", fg="#fff").pack(side="left")
-                 
+
         tk.Button(ch_header, text="+ Kanal Ekle",
                   font=("Segoe UI", 9, "bold"),
                   bg="#4ecca3", fg="black", relief="flat",
                   padx=10, cursor="hand2",
                   command=self._add_track_row).pack(side="right")
-                  
-        # Frame holding the dynamic tracks
+
         self.tracks_frame = tk.Frame(channels_container, bg="#16213e")
         self.tracks_frame.pack(fill="x", pady=(10, 0))
-        
-        # Add initial track row
+
         self._add_track_row()
 
         # Parametreler
@@ -204,6 +412,78 @@ class VadApp:
         self._param(param_frame, "Video FPS:",     self.fps_var,    "60")
         self._param(param_frame, "Margin (sn):",   self.margin_var, "0.5")
         self._param(param_frame, "VAD Threshold:", self.thresh_var, "0.4")
+
+        # Gri İşaretleme Ayarları
+        grey_frame = tk.Frame(self.root, bg="#16213e", pady=10, padx=18)
+        grey_frame.pack(fill="x", padx=20, pady=(4, 0))
+
+        grey_header = tk.Frame(grey_frame, bg="#16213e")
+        grey_header.pack(fill="x")
+
+        tk.Label(grey_header, text="🔘 Durgunluk Tespiti (Mavi Marker İşaretleme):",
+                 font=("Segoe UI", 10, "bold"), bg="#16213e", fg="#fff").pack(side="left")
+
+        tk.Checkbutton(grey_header, text="Aktif",
+                       variable=self.grey_var,
+                       font=("Segoe UI", 9, "bold"),
+                       bg="#16213e", fg="#4ecca3",
+                       selectcolor="#0f3460",
+                       activebackground="#16213e",
+                       command=self._toggle_grey_ui).pack(side="right")
+
+        # Açıklama satırı
+        self.grey_desc = tk.Label(grey_frame,
+                 text="Düşük enerjili kliplere DaVinci'de 🔘 MAVİ MARKER atılır.\nElemeyi kendiniz yaparsınız; hiçbir şey silinmez.",
+                 font=("Segoe UI", 8), bg="#16213e", fg="#666",
+                 justify="left")
+        self.grey_desc.pack(anchor="w", pady=(4, 6))
+
+        # Aksiyon Seçimi (Marker / Sil)
+        self.action_var = tk.StringVar(value="marker")
+        action_row = tk.Frame(grey_frame, bg="#16213e")
+        action_row.pack(fill="x", pady=(0,5))
+        
+        self.rb_marker = tk.Radiobutton(action_row, text="İşaretle (Mavi Marker At)", variable=self.action_var, value="marker",
+                       bg="#16213e", fg="#fff", selectcolor="#0f3460", font=("Segoe UI", 9, "bold"),
+                       activebackground="#16213e", activeforeground="#fff", command=self._update_action_desc)
+        self.rb_marker.pack(side="left", padx=(0,15))
+
+        self.rb_delete = tk.Radiobutton(action_row, text="Tamamen SİL (Klipleri Yok Et)", variable=self.action_var, value="delete",
+                       bg="#16213e", fg="#e94560", selectcolor="#0f3460", font=("Segoe UI", 9, "bold"),
+                       activebackground="#16213e", activeforeground="#fff", command=self._update_action_desc)
+        self.rb_delete.pack(side="left")
+
+        # Hassasiyet slider
+        slider_row = tk.Frame(grey_frame, bg="#16213e")
+        slider_row.pack(fill="x")
+
+        tk.Label(slider_row, text="Hassasiyet Eşiği:",
+                 font=("Segoe UI", 9), bg="#16213e", fg="#aaa",
+                 width=18, anchor="w").pack(side="left")
+
+        self.energy_slider = tk.Scale(
+            slider_row,
+            from_=1, to=100,
+            orient="horizontal",
+            length=300,
+            bg="#16213e", fg="#4ecca3",
+            troughcolor="#0f3460",
+            highlightthickness=0,
+            font=("Segoe UI", 8),
+            command=self._update_slider_label
+        )
+        self.energy_slider.set(20)   # Varsayılan: %20 eşik
+        self.energy_slider.pack(side="left", padx=(0, 10))
+
+        self.slider_label = tk.Label(slider_row,
+                                     text="20 / 100",
+                                     font=("Segoe UI", 9),
+                                     bg="#16213e", fg="#e94560")
+        self.slider_label.pack(side="left")
+
+        tk.Label(slider_row,
+                 text="← Sadece çok sessizler | Daha geniş işaretleme →",
+                 font=("Segoe UI", 7), bg="#16213e", fg="#444").pack(side="left", padx=10)
 
         # Başlat
         self.btn = tk.Button(self.root,
@@ -214,7 +494,7 @@ class VadApp:
                              command=self._start)
         self.btn.pack(pady=14)
 
-        self.progress = ttk.Progressbar(self.root, mode="indeterminate", length=760)
+        self.progress = ttk.Progressbar(self.root, mode="indeterminate", length=780)
         self.progress.pack(padx=20)
 
         self.status = tk.Label(self.root,
@@ -233,12 +513,27 @@ class VadApp:
                                              relief="flat", height=8)
         self.log.pack(fill="both", expand=True)
 
+    def _update_slider_label(self, val):
+        self.slider_label.config(text=f"{val} / 100")
+
+    def _update_action_desc(self):
+        if self.action_var.get() == "marker":
+            self.grey_desc.config(text="Düşük enerjili kliplere DaVinci'de 🔘 MAVİ MARKER atılır.\nElemeyi kendiniz yaparsınız; hiçbir şey silinmez.")
+        else:
+            self.grey_desc.config(text="Düşük enerjili klipler EDL'ye HİÇ YAZILMAZ (SİLİNİR).\nTimeline'da sadece aksiyon dolu klipler kalır.", fg="#e94560")
+
+    def _toggle_grey_ui(self):
+        state = "normal" if self.grey_var.get() else "disabled"
+        self.energy_slider.config(state=state)
+        self.rb_marker.config(state=state)
+        self.rb_delete.config(state=state)
+
     def _show_info(self):
         info_text = (
             "📌 Parametre Bilgileri:\n\n"
             "1. Video FPS (Saniyedeki Kare Sayısı):\n"
-            "Videolarınızın kare hızıdır (örn: 30, 60). EDL dosyasının videoyu doğru karede "
-            "kesebilmesi için videonun orijinal FPS değeri ile eşleşmelidir.\n\n"
+            "Videolarınızın kare hızıdır (örn: 30, 60). EDL/FCPXML dosyasının videoyu doğru "
+            "karede kesebilmesi için videonun orijinal FPS değeri ile eşleşmelidir.\n\n"
             "2. Margin (Pay/Boşluk):\n"
             "Bulunan konuşmanın başına ve sonuna eklenecek 'nefes/güvenlik' payıdır. "
             "Örneğin 0.5 girilirse, sesin başladığı yerin yarım saniye öncesinden kesmeye başlar, "
@@ -247,36 +542,41 @@ class VadApp:
             "Yapay zekanın hassasiyet sınırıdır (0.0 ile 1.0 arası).\n"
             "- 0.4 varsayılan ideal değerdir.\n"
             "- Düşürürseniz (örn: 0.2): Nefes, klavye sesi gibi hafif sesleri de konuşma sanabilir.\n"
-            "- Yükseltirseniz (örn: 0.7): Sadece çok gür sesleri alır, fısıltıları atlayabilir."
+            "- Yükseltirseniz (örn: 0.7): Sadece çok gür sesleri alır, fısıltıları atlayabilir.\n\n"
+            "4. Durgunluk Hassasiyeti (Mavi Marker İşaretleme):\n"
+            "EDL dosyasında düşük enerjili klipleri MAVİ MARKER ile işaretler.\n"
+            "- Düşük değer (ör: 10): Sadece neredeyse tamamen sessiz kliplere marker atar.\n"
+            "- Yüksek değer (ör: 60): Daha geniş bir kesime marker atar.\n"
+            "  Rocket League için 15-25 arasını öneririz.\n"
+            "  HİÇBİR KLİP SİLİNMEZ, sadece 'bak buna' diye mavi işaret konur."
         )
         messagebox.showinfo("Parametreler Hakkında", info_text)
 
     def _add_track_row(self):
         row_frame = tk.Frame(self.tracks_frame, bg="#1a1a2e", pady=4, padx=8)
         row_frame.pack(fill="x", pady=2)
-        
-        name_var = tk.StringVar(value=f"Kanal {len(self.track_rows) + 1}")
+
+        name_var  = tk.StringVar(value=f"Kanal {len(self.track_rows) + 1}")
         track_var = tk.StringVar(value="")
-        
+
         tk.Label(row_frame, text="İsim:", font=("Segoe UI", 9), bg="#1a1a2e", fg="#aaa").pack(side="left")
         name_entry = tk.Entry(row_frame, textvariable=name_var, width=15,
                               font=("Segoe UI", 9), bg="#0f3460", fg="white",
                               insertbackground="white", relief="flat")
         name_entry.pack(side="left", padx=(5, 15))
-        
+
         tk.Label(row_frame, text="Ses İzi:", font=("Segoe UI", 9), bg="#1a1a2e", fg="#aaa").pack(side="left")
-        
+
         track_combo = ttk.Combobox(row_frame, textvariable=track_var,
                                    state="readonly", width=40,
                                    font=("Segoe UI", 9))
         track_combo.pack(side="left", padx=(5, 15))
-        
-        # Populate combobox if tracks already loaded
+
         if self.tracks:
             track_combo["values"] = [t["label"] for t in self.tracks]
             if len(self.tracks) > 0:
                 track_combo.current(0)
-                
+
         def play_preview():
             t_label = track_var.get()
             if not t_label:
@@ -291,7 +591,7 @@ class VadApp:
             except StopIteration:
                 messagebox.showerror("Hata", f"Geçersiz ses izi: {t_label}")
                 return
-            
+
             def _ffplay_thread():
                 tmp_wav = os.path.join(tempfile.gettempdir(), f"preview_{si}.wav")
                 try:
@@ -319,18 +619,18 @@ class VadApp:
         def delete_row():
             row_frame.destroy()
             self.track_rows = [r for r in self.track_rows if r["frame"] != row_frame]
-            
+
         del_btn = tk.Button(row_frame, text="Sil",
                             font=("Segoe UI", 8),
                             bg="#e94560", fg="white", relief="flat",
                             padx=5, cursor="hand2", command=delete_row)
         del_btn.pack(side="right")
-        
+
         self.track_rows.append({
-            "frame": row_frame,
-            "name_var": name_var,
+            "frame":     row_frame,
+            "name_var":  name_var,
             "track_var": track_var,
-            "combo": track_combo
+            "combo":     track_combo
         })
 
     def _param(self, parent, label, var, hint=""):
@@ -357,15 +657,14 @@ class VadApp:
         try:
             self.tracks = get_audio_tracks(path)
             labels = [t["label"] for t in self.tracks]
-            
-            # Update all existing comboboxes
+
             for i, row in enumerate(self.track_rows):
                 row["combo"]["values"] = labels
                 if len(labels) > i:
                     row["track_var"].set(labels[i])
                 elif len(labels) > 0:
                     row["track_var"].set(labels[0])
-                    
+
             self._log(f"{len(labels)} ses track'i bulundu:")
             for t in self.tracks:
                 self._log(f"  {t['label']}")
@@ -386,15 +685,15 @@ class VadApp:
         if not mkv:
             messagebox.showwarning("Uyarı", "Önce MKV dosyasını seçmelisin!")
             return
-            
+
         if len(self.track_rows) == 0:
             messagebox.showwarning("Uyarı", "En az 1 ses kanalı eklemelisin!")
             return
-            
+
         selected_channels = []
         for r in self.track_rows:
             t_label = r["track_var"].get()
-            t_name = r["name_var"].get()
+            t_name  = r["name_var"].get()
             if not t_label:
                 messagebox.showwarning("Uyarı", f"Lütfen '{t_name}' için bir ses izi seçin!")
                 return
@@ -413,6 +712,11 @@ class VadApp:
             messagebox.showerror("Hata", "FPS, Margin ve Threshold sayısal olmalı!")
             return
 
+        do_grey = self.grey_var.get()
+        # Slider 1-100 arası → 0.001 - 0.10 arası RMS normalize eşiğine çevir
+        slider_val     = self.energy_slider.get()
+        energy_thresh  = slider_val / 1000.0   # 20 → 0.020
+
         output = filedialog.asksaveasfilename(
             title="EDL dosyasını kaydet",
             defaultextension=".edl",
@@ -426,13 +730,15 @@ class VadApp:
 
         thread = threading.Thread(
             target=self._run,
-            args=(mkv, selected_channels, output, fps, margin, thresh),
+            args=(mkv, selected_channels, output, fps, margin, thresh,
+                  do_grey, energy_thresh),
             daemon=True)
         thread.start()
 
-    def _run(self, mkv, selected_channels, output, fps, margin, thresh):
+    def _run(self, mkv, selected_channels, output, fps, margin, thresh,
+             do_grey, energy_thresh):
         tmp_dir = tempfile.mkdtemp()
-        
+
         def upd(msg, color="#f5a623"):
             self.root.after(0, lambda: self._set_status(msg, color))
             self.root.after(0, lambda: self._log(msg))
@@ -441,9 +747,10 @@ class VadApp:
             import torch
 
             upd("Silero VAD modeli yükleniyor...")
-            
-            # Local cache directory check
-            cache_dir = os.path.join(os.path.expanduser('~'), '.cache', 'torch', 'hub', 'snakers4_silero-vad_master')
+
+            # Yerel önbellek kontrolü
+            cache_dir = os.path.join(os.path.expanduser('~'), '.cache', 'torch',
+                                     'hub', 'snakers4_silero-vad_master')
             loaded_locally = False
             if os.path.exists(cache_dir):
                 try:
@@ -467,7 +774,6 @@ class VadApp:
                         trust_repo=True
                     )
                 except TypeError:
-                    # trust_repo is not supported in older torch versions
                     model, utils = torch.hub.load(
                         repo_or_dir='snakers4/silero-vad',
                         model='silero_vad',
@@ -476,40 +782,72 @@ class VadApp:
 
             (get_speech_timestamps, _, read_audio, _, _) = utils
 
-            all_ts = []
+            all_ts         = []
             files_to_delete = []
+            # VAD analizi için kullanılan WAV dosyalarını sakla (enerji hesabı için)
+            channel_wavs   = []
 
             for ch in selected_channels:
-                ch_name = ch["name"]
-                si = ch["stream_index"]
+                ch_name  = ch["name"]
+                si       = ch["stream_index"]
                 wav_path = os.path.join(tmp_dir, f"{ch_name}_temp.wav")
                 files_to_delete.append(wav_path)
-                
+                channel_wavs.append(wav_path)
+
                 upd(f"'{ch_name}' track ayıklanıyor (ffmpeg)...")
                 extract_track(mkv, si, wav_path)
-                
+
                 upd(f"'{ch_name}' track analiz ediliyor...")
                 audio = read_audio(wav_path)
-                ts = get_speech_timestamps(
+                ts    = get_speech_timestamps(
                     audio, model, sampling_rate=16000,
                     threshold=thresh,
                     min_speech_duration_ms=150,
                     min_silence_duration_ms=300)
-                
+
                 upd(f"  → '{ch_name}' kanalında {len(ts)} konuşma segmenti bulundu")
                 all_ts.extend(ts)
 
             upd("Segmentler birleştiriliyor (OR mantığı)...")
             merged = merge_intervals(all_ts, sample_rate=16000, margin_sec=margin)
-            
+
             if len(merged) == 0:
                 upd("Uyarı: Konuşma bulunamadı!", "#e94560")
+
             else:
                 total_dk = sum(e - s for s, e in merged) / 60
                 upd(f"  → {len(merged)} segment, toplam {total_dk:.1f} dakika korunuyor")
 
+            # ── Enerji Analizi ──────────────────────────────────────────────
+            energies = []
+            grey_count = 0
+
+            if do_grey and channel_wavs and len(merged) > 0:
+                upd("🔎 Klip enerjileri analiz ediliyor (marker işaretleme)...")
+
+                for (start, end) in merged:
+                    # Birden fazla kanal varsa en yüksek enerjiyi al
+                    # (herhangi bir kanalda heyecan varsa klibi koru)
+                    max_energy = 0.0
+                    for wav_path in channel_wavs:
+                        if os.path.exists(wav_path):
+                            e = calculate_clip_energy(wav_path, start, end)
+                            if e > max_energy:
+                                max_energy = e
+                    energies.append(max_energy)
+                    if max_energy < energy_thresh:
+                        grey_count += 1
+
+                upd(f"  → {grey_count} klip 'düşük enerji' olarak işaretlendi (Mavi Marker)")
+                upd(f"  → {len(merged) - grey_count} klip normal (işaretsiz) kalacak")
+            else:
+                # İşaretleme kapalıysa tüm enerjileri yüksek ver
+                energies = [1.0] * len(merged)
+
+            # ── Çıktı Dosyası ────────────────────────────────────────────────
             upd("EDL yazılıyor...")
-            write_edl(merged, mkv, output, fps=fps)
+            delete_low = (self.action_var.get() == "delete")
+            write_edl(merged, energies, mkv, output, fps=fps, energy_threshold=energy_thresh, do_grey=do_grey, delete_low_energy=delete_low)
 
             for f in files_to_delete:
                 try:
@@ -517,18 +855,40 @@ class VadApp:
                 except Exception:
                     pass
 
-            self.root.after(0, self._done)
+            self.root.after(0, lambda: self._done(output, grey_count, len(merged)))
 
         except Exception as e:
             import traceback
             tb = traceback.format_exc()
             self.root.after(0, lambda: self._error(str(e), tb))
 
-    def _done(self):
+    def _done(self, output, grey_count, total_count):
         self.progress.stop()
         self.btn.config(state="normal")
-        self._set_status("✅ EDL hazır! DaVinci: File > Import > Timeline > EDL", "#4ecca3")
-        self._log("\n✅ Tamamlandı! DaVinci'de File > Import > Timeline > EDL ile aç.")
+        is_delete = (self.action_var.get() == "delete")
+        
+        if is_delete:
+            msg = (f"✅ EDL hazır! {grey_count} klip otomatik SİLİNDİ.\n"
+                   f"Timeline'da sadece {total_count - grey_count} adet yüksek enerjili klip var.")
+            self._set_status(msg, "#4ecca3")
+            self._log(f"\n✅ Tamamlandı!")
+            self._log(f"   İlk Toplam klip: {total_count}")
+            self._log(f"   🗑️ Çöpe atılan: {grey_count}")
+            self._log(f"   ✅ Kalan Sağlam Klip: {total_count - grey_count}")
+            self._log(f"\n👉 DaVinci'de: File > Import > Timeline > EDL ile klipleri al.")
+        else:
+            msg = (f"✅ EDL ve MARKERS dosyaları hazır! {grey_count} marker.\n"
+                   f"1. Klipler İçin: File > Import > EDL > Asıl .edl dosyasını seç.\n"
+                   f"2. Marker'lar İçin: Sağ tıkla > Import > Timeline Markers > Sonu _MARKERS.edl olanı seç!")
+            self._set_status(msg, "#4ecca3")
+            self._log(f"\n✅ Tamamlandı!")
+            self._log(f"   Toplam klip: {total_count}")
+            self._log(f"   🔘 Markerlı (kontrol edilecek): {grey_count}")
+            self._log(f"   ✅ Normal (güvenli): {total_count - grey_count}")
+            self._log(f"\n👉 DaVinci'ye Alırken DİKKAT:")
+            self._log(f"   1. Klipleri almak için her zamanki .edl dosyasını içeri aktarın.")
+            self._log(f"   2. Markerları almak için Timeline'a SAĞ TIKLAYIP Import Marker deyin ve")
+            self._log(f"      yanında otomatik oluşturulan _MARKERS.edl dosyasını seçin!")
 
     def _error(self, msg, tb=""):
         self.progress.stop()
@@ -544,34 +904,34 @@ if __name__ == "__main__":
     missing = check_dependencies()
     if missing:
         msg_title = "Eksik Bileşen Hatası / Missing Dependencies"
-        msg_text = "Uygulamanın çalışabilmesi için bazı eksik bileşenler bulundu:\n\n"
+        msg_text  = "Uygulamanın çalışabilmesi için bazı eksik bileşenler bulundu:\n\n"
         for item in missing:
             msg_text += f"❌ {item}\n"
-        
+
         msg_text += "\n💡 Çözüm Adımları:\n"
         if "torch" in missing or "torchaudio" in missing:
             msg_text += "1. Terminali / Komut İstemi'ni (CMD) açın.\n"
             msg_text += "2. Şu komutu yazarak gerekli kütüphaneleri kurun:\n"
             msg_text += "   pip install -r requirements.txt\n"
             msg_text += "   (veya: pip install torch torchaudio)\n\n"
-        
+
         if any("ffmpeg" in item for item in missing):
             msg_text += "3. FFmpeg programının bilgisayarınızda yüklü ve PATH ortam değişkenine ekli olduğundan emin olun.\n"
-        
+
         print("\n" + "="*50)
         print(msg_text)
         print("="*50)
-        
+
         try:
             import tkinter as tk
             from tkinter import messagebox
             root = tk.Tk()
-            root.withdraw()  # Ana pencereyi gizle
+            root.withdraw()
             messagebox.showerror(msg_title, msg_text)
             root.destroy()
         except Exception:
             pass
-            
+
         input("\nKapatmak için Enter tuşuna basın... (Press Enter to close...)")
         sys.exit(1)
 
