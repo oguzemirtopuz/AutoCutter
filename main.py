@@ -3,7 +3,7 @@ AutoCutter v2.0
 --------------------------------
 MKV dosyasından track'leri otomatik ayırır,
 Silero VAD ile konuşma anlarını tespit eder,
-DaVinci Resolve için FCPXML (veya EDL) üretir.
+DaVinci Resolve için FCPXML timeline üretir.
 Düşük enerjili (sıkıcı) klipler FCPXML'de gri renk ile işaretlenir.
 
 Kurulum (bir kez):
@@ -52,7 +52,7 @@ def get_audio_tracks(mkv_path):
         "-select_streams", "a",
         mkv_path
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     data = json.loads(result.stdout)
     tracks = []
     for i, stream in enumerate(data.get("streams", [])):
@@ -155,6 +155,115 @@ def calculate_clip_energy(wav_path, start_sec, end_sec):
         return 0.0
 
 
+def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
+                 energy_threshold=0.02, do_grey=True, delete_low_energy=False):
+    """DaVinci Resolve için FCPXML timeline üretir."""
+    from urllib.parse import quote
+    clip_name = os.path.basename(video_path)
+    fps_int = int(fps)
+    if fps_int <= 0:
+        raise ValueError("FPS sıfırdan büyük olmalı.")
+
+    def sec_to_frames(seconds):
+        return max(0, int(round(seconds * fps_int)))
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-print_format", "json",
+         "-show_format", "-show_streams", video_path],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
+    metadata = json.loads(probe.stdout)
+    video_duration = float(metadata.get("format", {}).get("duration", 0) or 0)
+    if video_duration <= 0:
+        video_duration = max((e for _, e in intervals), default=0) + 1
+    streams = metadata.get("streams", [])
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    audio_channels = max((int(s.get("channels", 2) or 2) for s in audio_streams), default=0)
+    video_stream = video_streams[0] if video_streams else {}
+
+    kept = []
+    for i, (start, end) in enumerate(intervals):
+        energy = energies[i] if i < len(energies) else 1.0
+        if end <= start:
+            continue
+        if do_grey and delete_low_energy and energy < energy_threshold:
+            continue
+        kept.append((start, end, energy))
+
+    total_frames = sum(sec_to_frames(e - s) for s, e, _ in kept)
+    root = ET.Element("fcpxml", version="1.5")
+    resources = ET.SubElement(root, "resources")
+    fmt_id, asset_id = "r1", "r2"
+    ET.SubElement(resources, "format", id=fmt_id,
+                  name=f"FFVideoFormat{fps_int}p",
+                  frameDuration=f"1/{fps_int}s",
+                  width=str(int(video_stream.get("width", 1920) or 1920)),
+                  height=str(int(video_stream.get("height", 1080) or 1080)))
+    asset = ET.SubElement(
+        resources, "asset", id=asset_id, name=clip_name,
+        uid=uuid.uuid4().hex.upper(), start="0s",
+        duration=f"{sec_to_frames(video_duration)}/{fps_int}s",
+        hasVideo="1", hasAudio="1" if audio_streams else "0",
+        audioSources=str(len(audio_streams)),
+        audioChannels=str(audio_channels), audioRate="48000")
+    media_uri = "file://localhost/" + os.path.abspath(video_path).replace("\\", "/")
+    ET.SubElement(asset, "media-rep", kind="original-media", src=media_uri)
+
+    library = ET.SubElement(root, "library")
+    event = ET.SubElement(library, "event", name="AutoCutter Export")
+    project = ET.SubElement(event, "project", name="AutoCutter")
+    sequence = ET.SubElement(
+        project, "sequence", duration=f"{total_frames}/{fps_int}s",
+        format=fmt_id, tcStart="0s", tcFormat="NDF",
+        audioLayout="stereo", audioRate="48k")
+    spine = ET.SubElement(sequence, "spine")
+    record_frames = 0
+    markers = []
+    for start, end, energy in kept:
+        source_start = sec_to_frames(start)
+        duration = sec_to_frames(end - start)
+        if duration <= 0:
+            continue
+        clip = ET.SubElement(
+            spine, "asset-clip", name=clip_name, ref=asset_id,
+            offset=f"{record_frames}/{fps_int}s",
+            start=f"{source_start}/{fps_int}s",
+            duration=f"{duration}/{fps_int}s")
+        if do_grey and not delete_low_energy and energy < energy_threshold:
+            ET.SubElement(clip, "marker", start="0s",
+                          duration=f"{duration}/{fps_int}s",
+                          value="Düşük Enerji (İncele)", note="AutoCutter")
+            rec_in_tc = format_tc(record_frames / fps_int, fps_int)
+            markers.append(rec_in_tc)
+        record_frames += duration
+
+    xml_str = ET.tostring(root, encoding="unicode", xml_declaration=False)
+    dom = minidom.parseString(xml_str)
+    pretty = dom.toprettyxml(indent="    ", encoding="utf-8")
+    lines = pretty.decode("utf-8").split("\n")
+
+    with open(output_path, "w", encoding="utf-8") as output_file:
+        output_file.write('<?xml version="1.0" encoding="UTF-8"?>\n')
+        output_file.write('<!DOCTYPE fcpxml>\n')
+        output_file.write("\n".join(lines[1:]))
+
+    # Eger marker modu seciliyse, her marker icin ayri bir EDL dosyasi olustur (_MARKERS.edl)
+    if do_grey and not delete_low_energy and markers:
+        if output_path.lower().endswith(".fcpxml"):
+            marker_path = output_path[:-7] + "_MARKERS.edl"
+        elif output_path.lower().endswith(".edl"):
+            marker_path = output_path[:-4] + "_MARKERS.edl"
+        else:
+            marker_path = output_path + "_MARKERS.edl"
+
+        with open(marker_path, "w", encoding="utf-8") as fm:
+            fm.write("TITLE: AutoCutter_Markers\n")
+            fm.write("FCM: NON-DROP FRAME\n\n")
+            for idx, m_tc in enumerate(markers, 1):
+                fm.write(f"{idx:03d}  AX       V     C        {m_tc} {m_tc} {m_tc} {m_tc}\n")
+                fm.write(f"* LOC: {m_tc} BLUE Dusuk Enerji\n\n")
+
+
 def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_threshold=0.02, do_grey=False, delete_low_energy=False):
     clip_name = os.path.basename(video_filename)
     record_tc = 0.0
@@ -183,152 +292,14 @@ def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_t
                 
             record_tc += duration
 
-    # Eger marker modu seciliyse, her marker icin ayri bir EDL event'i olustur
     if do_grey and not delete_low_energy and markers:
         marker_path = output_path.replace(".edl", "_MARKERS.edl")
         with open(marker_path, "w", encoding="utf-8") as fm:
             fm.write("TITLE: AutoCutter_Markers\n")
             fm.write("FCM: NON-DROP FRAME\n\n")
             for idx, m_tc in enumerate(markers, 1):
-                # Her marker kendi EDL event'ine sahip olmali, yoksa DaVinci hepsini tek marker yapar
                 fm.write(f"{idx:03d}  AX       V     C        {m_tc} {m_tc} {m_tc} {m_tc}\n")
                 fm.write(f"* LOC: {m_tc} BLUE Dusuk Enerji\n\n")
-
-
-def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
-                 energy_threshold=0.02):
-    """
-    DaVinci Resolve'un okuyabileceği FCPXML v1.9 dosyası üretir.
-    Düşük enerjili klipler 'Gri' (label rengi: label-11) ile işaretlenir.
-    Yüksek enerjili klipler işaretsiz (normal) kalır.
-
-    DaVinci Resolve renk etiketleri:
-      label-1  = Kırmızı
-      label-2  = Turuncu
-      label-3  = Sarı
-      label-4  = Açık Yeşil
-      label-5  = Koyu Yeşil
-      label-6  = Koyu Çiçek
-      label-7  = Pembe
-      label-8  = Bej
-      label-9  = Mavi
-      label-10 = Mor
-      label-11 = Gri
-    """
-    clip_name  = os.path.basename(video_path)
-    fps_int    = int(fps)
-    fps_str    = str(fps_int)
-
-    # Toplam süre (saniye)
-    total_dur = sum(max(0, e - s) for s, e in intervals)
-    total_frames = int(round(total_dur * fps))
-
-    def sec_to_frames(sec):
-        return int(round(sec * fps))
-
-    root = ET.Element("fcpxml", version="1.5")
-
-    # Resources
-    resources = ET.SubElement(root, "resources")
-
-    # Format tanımı
-    fmt_id = "r1"
-    ET.SubElement(resources, "format",
-                  id=fmt_id,
-                  name=f"FFVideoFormat{fps_int}p",
-                  frameDuration=f"1/{fps_str}s",
-                  width="1920",
-                  height="1080")
-
-    # Asset tanımı (ana video dosyası)
-    asset_id  = "r2"
-    asset_uid = uuid.uuid4().hex.upper()
-    # Video süresini ffprobe ile almaya çalış, yoksa büyük bir değer koy
-    try:
-        probe_cmd = [
-            "ffprobe", "-v", "quiet",
-            "-print_format", "json",
-            "-show_format",
-            video_path
-        ]
-        probe_result = subprocess.run(probe_cmd, capture_output=True, text=True)
-        probe_data   = json.loads(probe_result.stdout)
-        video_dur_sec = float(probe_data["format"]["duration"])
-    except Exception:
-        video_dur_sec = 3600.0  # Fallback: 1 saat
-
-    video_dur_frames = int(round(video_dur_sec * fps))
-
-    asset = ET.SubElement(resources, "asset",
-                          id=asset_id,
-                          name=clip_name,
-                          uid=asset_uid,
-                          start="0s",
-                          duration=f"{video_dur_frames}/{fps_str}s",
-                          hasVideo="1",
-                          hasAudio="1",
-                          audioSources="1",
-                          audioChannels="2",
-                          audioRate="48000")
-    video_src = "file://localhost/" + video_path.replace("\\", "/")
-    ET.SubElement(asset, "media-rep",
-                  kind="original-media",
-                  src=video_src)
-
-    # Library > Event > Project > Sequence > Spine
-    library    = ET.SubElement(root, "library")
-    event      = ET.SubElement(library, "event", name="AutoCutter Export")
-    project    = ET.SubElement(event, "project", name="AutoCutter")
-    sequence   = ET.SubElement(project, "sequence",
-                               duration=f"{total_frames}/{fps_str}s",
-                               format=fmt_id,
-                               tcStart="0s",
-                               tcFormat="NDF",
-                               audioLayout="stereo",
-                               audioRate="48k")
-    spine      = ET.SubElement(sequence, "spine")
-
-    # Her klibi spine'a ekle
-    record_frames = 0
-    for i, ((start, end), energy) in enumerate(zip(intervals, energies)):
-        duration = end - start
-        if duration <= 0:
-            continue
-
-        src_start_frames = sec_to_frames(start)
-        src_dur_frames   = sec_to_frames(duration)
-        rec_start_frames = record_frames
-
-        clip_attrs = {
-            "name": clip_name,
-            "ref":  asset_id,
-            "offset": f"{rec_start_frames}/{fps_str}s",
-            "start":  f"{src_start_frames}/{fps_str}s",
-            "duration": f"{src_dur_frames}/{fps_str}s",
-        }
-
-        # Düşük enerji ise marker ekle (DaVinci Resolve marker'ları okur)
-        clip = ET.SubElement(spine, "clip", **clip_attrs)
-        if energy < energy_threshold:
-            ET.SubElement(clip, "marker",
-                          start=f"{src_start_frames}/{fps_str}s",
-                          duration=f"{src_dur_frames}/{fps_str}s",
-                          value="Düşük Enerji (İncele)",
-                          note="AutoCutter")
-        record_frames += src_dur_frames
-
-    # XML'i formatla ve yaz
-    xml_str = ET.tostring(root, encoding="unicode", xml_declaration=False)
-    dom     = minidom.parseString(xml_str)
-    pretty  = dom.toprettyxml(indent="    ", encoding="utf-8")
-
-    # minidom'un eklediği ilk satırı (<?xml...?>) koru ama DOCTYPE ekle
-    lines = pretty.decode("utf-8").split("\n")
-    # FCPXML için DOCTYPE gerekmiyor ama versiyon satırını düzelt
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
-        f.write('<!DOCTYPE fcpxml>\n')
-        f.write("\n".join(lines[1:]))  # minidom'un xml satırını atla
 
 
 class VadApp:
@@ -367,7 +338,7 @@ class VadApp:
         info_btn.pack(side="right")
 
         tk.Label(self.root,
-                 text="MKV seç → Kanalları belirle → EDL al → DaVinci'ye at",
+                 text="MKV seç → Kanalları belirle → FCPXML oluştur → DaVinci'ye aktar",
                  font=("Segoe UI", 9), bg="#1a1a2e", fg="#888").pack(pady=(0, 12))
 
         # MKV seçimi
@@ -487,7 +458,7 @@ class VadApp:
 
         # Başlat
         self.btn = tk.Button(self.root,
-                             text="▶  Analiz Et & EDL Üret",
+                             text="▶  Analiz Et & FCPXML Üret",
                              font=("Segoe UI", 11, "bold"),
                              bg="#0f3460", fg="white", relief="flat",
                              padx=20, pady=8, cursor="hand2",
@@ -520,7 +491,7 @@ class VadApp:
         if self.action_var.get() == "marker":
             self.grey_desc.config(text="Düşük enerjili kliplere DaVinci'de 🔘 MAVİ MARKER atılır.\nElemeyi kendiniz yaparsınız; hiçbir şey silinmez.")
         else:
-            self.grey_desc.config(text="Düşük enerjili klipler EDL'ye HİÇ YAZILMAZ (SİLİNİR).\nTimeline'da sadece aksiyon dolu klipler kalır.", fg="#e94560")
+            self.grey_desc.config(text="Düşük enerjili klipler FCPXML timeline'ına eklenmez.\nTimeline'da sadece diğer klipler kalır.", fg="#e94560")
 
     def _toggle_grey_ui(self):
         state = "normal" if self.grey_var.get() else "disabled"
@@ -532,7 +503,7 @@ class VadApp:
         info_text = (
             "📌 Parametre Bilgileri:\n\n"
             "1. Video FPS (Saniyedeki Kare Sayısı):\n"
-            "Videolarınızın kare hızıdır (örn: 30, 60). EDL/FCPXML dosyasının videoyu doğru "
+            "Videolarınızın kare hızıdır (örn: 30, 60). FCPXML dosyasının videoyu doğru "
             "karede kesebilmesi için videonun orijinal FPS değeri ile eşleşmelidir.\n\n"
             "2. Margin (Pay/Boşluk):\n"
             "Bulunan konuşmanın başına ve sonuna eklenecek 'nefes/güvenlik' payıdır. "
@@ -544,7 +515,7 @@ class VadApp:
             "- Düşürürseniz (örn: 0.2): Nefes, klavye sesi gibi hafif sesleri de konuşma sanabilir.\n"
             "- Yükseltirseniz (örn: 0.7): Sadece çok gür sesleri alır, fısıltıları atlayabilir.\n\n"
             "4. Durgunluk Hassasiyeti (Mavi Marker İşaretleme):\n"
-            "EDL dosyasında düşük enerjili klipleri MAVİ MARKER ile işaretler.\n"
+            "FCPXML dosyasında düşük enerjili klipleri marker ile işaretler.\n"
             "- Düşük değer (ör: 10): Sadece neredeyse tamamen sessiz kliplere marker atar.\n"
             "- Yüksek değer (ör: 60): Daha geniş bir kesime marker atar.\n"
             "  Rocket League için 15-25 arasını öneririz.\n"
@@ -718,9 +689,9 @@ class VadApp:
         energy_thresh  = slider_val / 1000.0   # 20 → 0.020
 
         output = filedialog.asksaveasfilename(
-            title="EDL dosyasını kaydet",
-            defaultextension=".edl",
-            filetypes=[("EDL Dosyaları", "*.edl")])
+            title="FCPXML dosyasını kaydet",
+            defaultextension=".fcpxml",
+            filetypes=[("Final Cut Pro XML Dosyaları", "*.fcpxml")])
         if not output:
             return
 
@@ -844,10 +815,18 @@ class VadApp:
                 # İşaretleme kapalıysa tüm enerjileri yüksek ver
                 energies = [1.0] * len(merged)
 
-            # ── Çıktı Dosyası ────────────────────────────────────────────────
-            upd("EDL yazılıyor...")
+            # ── Çıktı Dosyaları ──────────────────────────────────────────────
+            upd("Timeline dosyaları oluşturuluyor (FCPXML + EDL)...")
             delete_low = (self.action_var.get() == "delete")
-            write_edl(merged, energies, mkv, output, fps=fps, energy_threshold=energy_thresh, do_grey=do_grey, delete_low_energy=delete_low)
+            write_fcpxml(merged, energies, mkv, output, fps=fps,
+                         energy_threshold=energy_thresh, do_grey=do_grey,
+                         delete_low_energy=delete_low)
+
+            # Yanında her zaman klasik EDL dosyasını da oluştur
+            edl_output = output[:-7] + ".edl" if output.lower().endswith(".fcpxml") else output + ".edl"
+            write_edl(merged, energies, mkv, edl_output, fps=fps,
+                      energy_threshold=energy_thresh, do_grey=do_grey,
+                      delete_low_energy=delete_low)
 
             for f in files_to_delete:
                 try:
@@ -860,35 +839,39 @@ class VadApp:
         except Exception as e:
             import traceback
             tb = traceback.format_exc()
-            self.root.after(0, lambda: self._error(str(e), tb))
+            err_msg = str(e)
+            print(f"Hata detayı:\n{tb}")
+            self.root.after(0, lambda m=err_msg, t=tb: self._error(m, t))
 
     def _done(self, output, grey_count, total_count):
         self.progress.stop()
         self.btn.config(state="normal")
-        is_delete = (self.action_var.get() == "delete")
-        
+        is_delete = self.action_var.get() == "delete" and self.grey_var.get()
+        shown_count = total_count - grey_count if is_delete else total_count
+
         if is_delete:
-            msg = (f"✅ EDL hazır! {grey_count} klip otomatik SİLİNDİ.\n"
-                   f"Timeline'da sadece {total_count - grey_count} adet yüksek enerjili klip var.")
+            msg = (f"✅ FCPXML hazır! {grey_count} klip otomatik SİLİNDİ.\n"
+                   f"Timeline'da sadece {shown_count} adet yüksek enerjili klip var.")
             self._set_status(msg, "#4ecca3")
-            self._log(f"\n✅ Tamamlandı!")
+            self._log("\n✅ Tamamlandı!")
             self._log(f"   İlk Toplam klip: {total_count}")
             self._log(f"   🗑️ Çöpe atılan: {grey_count}")
-            self._log(f"   ✅ Kalan Sağlam Klip: {total_count - grey_count}")
-            self._log(f"\n👉 DaVinci'de: File > Import > Timeline > EDL ile klipleri al.")
+            self._log(f"   ✅ Kalan Sağlam Klip: {shown_count}")
+            self._log("\n👉 DaVinci Resolve'da: File > Import > Timeline > Import AAF, EDL, XML ile .fcpxml dosyasını açın.")
         else:
-            msg = (f"✅ EDL ve MARKERS dosyaları hazır! {grey_count} marker.\n"
-                   f"1. Klipler İçin: File > Import > EDL > Asıl .edl dosyasını seç.\n"
-                   f"2. Marker'lar İçin: Sağ tıkla > Import > Timeline Markers > Sonu _MARKERS.edl olanı seç!")
+            msg = (f"✅ FCPXML ve MARKERS dosyaları hazır! {grey_count} marker.\n"
+                   f"1. Klipler İçin: File > Import > Timeline > Import AAF, EDL, XML ile .fcpxml dosyasını seçin.\n"
+                   f"2. Marker'lar İçin: Timeline'a sağ tıkla > Timelines > Import > Timeline Markers from EDL > Sonu _MARKERS.edl olanı seç!")
             self._set_status(msg, "#4ecca3")
-            self._log(f"\n✅ Tamamlandı!")
+            self._log("\n✅ Tamamlandı!")
             self._log(f"   Toplam klip: {total_count}")
             self._log(f"   🔘 Markerlı (kontrol edilecek): {grey_count}")
             self._log(f"   ✅ Normal (güvenli): {total_count - grey_count}")
-            self._log(f"\n👉 DaVinci'ye Alırken DİKKAT:")
-            self._log(f"   1. Klipleri almak için her zamanki .edl dosyasını içeri aktarın.")
-            self._log(f"   2. Markerları almak için Timeline'a SAĞ TIKLAYIP Import Marker deyin ve")
-            self._log(f"      yanında otomatik oluşturulan _MARKERS.edl dosyasını seçin!")
+            self._log("\n👉 DaVinci'ye Alırken Seçeceğiniz Yol:")
+            self._log("   • 1. Seçenek (FCPXML): File > Import > Timeline > Import AAF, EDL, XML diyerek .fcpxml seçin.")
+            self._log("   • 2. Seçenek (Klasik EDL): File > Import > Timeline > EDL diyerek yanında oluşan .edl seçin.")
+            self._log("   • Marker'lar İçin: Timeline'a SAĞ TIKLAYIP Timelines > Import > Timeline Markers from EDL deyin ve")
+            self._log("     yanında otomatik oluşan _MARKERS.edl dosyasını seçin!")
 
     def _error(self, msg, tb=""):
         self.progress.stop()

@@ -32,3 +32,5 @@ env/
 # App specifics
 *.wav
 *.edl
+*.fcpxml
+main_backup.py
