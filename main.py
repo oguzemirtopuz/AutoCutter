@@ -83,6 +83,22 @@ def check_dependencies():
     return missing
 
 
+def get_video_duration(video_path):
+    """ffprobe ile video süresini saniye cinsinden döndürür (hata durumunda 0.0)."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            video_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        val = (res.stdout or "").strip()
+        return float(val) if val else 0.0
+    except Exception:
+        return 0.0
+
+
 def get_audio_tracks(mkv_path):
     cmd = [
         "ffprobe", "-v", "quiet",
@@ -381,6 +397,9 @@ class VadApp:
         self.thresh_var  = tk.StringVar(value="0.4")
         self.grey_var    = tk.BooleanVar(value=True)   # Gri işaretleme aktif mi?
         self.tracks      = []
+        self._video_duration = 0.0
+        self.preview_mode_var = tk.StringVar(value="middle")
+        self.preview_sec_var  = tk.StringVar(value="60")
 
         # Track rows: list of dicts {frame, name_var, track_var, combo}
         self.track_rows  = []
@@ -436,6 +455,23 @@ class VadApp:
                   bg="#4ecca3", fg="black", relief="flat",
                   padx=10, cursor="hand2",
                   command=self._add_track_row).pack(side="right")
+
+        preview_bar = tk.Frame(channels_container, bg="#16213e")
+        preview_bar.pack(fill="x", pady=(6, 0))
+        tk.Label(preview_bar, text="🎧 Önizleme Konumu (10 sn):",
+                 font=("Segoe UI", 8), bg="#16213e", fg="#aaa").pack(side="left", padx=(0, 8))
+        tk.Radiobutton(preview_bar, text="Başlangıç", variable=self.preview_mode_var, value="start",
+                       bg="#16213e", fg="#ccc", selectcolor="#0f3460", font=("Segoe UI", 8),
+                       activebackground="#16213e", activeforeground="#fff").pack(side="left", padx=(0, 6))
+        tk.Radiobutton(preview_bar, text="Orta", variable=self.preview_mode_var, value="middle",
+                       bg="#16213e", fg="#4ecca3", selectcolor="#0f3460", font=("Segoe UI", 8),
+                       activebackground="#16213e", activeforeground="#4ecca3").pack(side="left", padx=(0, 6))
+        tk.Radiobutton(preview_bar, text="Saniye:", variable=self.preview_mode_var, value="custom",
+                       bg="#16213e", fg="#ccc", selectcolor="#0f3460", font=("Segoe UI", 8),
+                       activebackground="#16213e", activeforeground="#fff").pack(side="left")
+        tk.Entry(preview_bar, textvariable=self.preview_sec_var, width=6,
+                 font=("Segoe UI", 8), bg="#0f3460", fg="white",
+                 insertbackground="white", relief="flat").pack(side="left", padx=(4, 0))
 
         self.tracks_frame = tk.Frame(channels_container, bg="#16213e")
         self.tracks_frame.pack(fill="x", pady=(10, 0))
@@ -710,23 +746,48 @@ class VadApp:
                 messagebox.showerror("Hata", f"Geçersiz ses izi: {t_label}")
                 return
 
-            def _ffplay_thread():
-                tmp_wav = os.path.join(tempfile.gettempdir(), f"preview_{si}.wav")
+            mode = self.preview_mode_var.get()
+            duration = self._video_duration or 0.0
+            if mode == "middle":
+                start_sec = max(0.0, (duration / 2.0) - 5.0) if duration > 10.0 else 0.0
+            elif mode == "custom":
+                try:
+                    start_sec = float(self.preview_sec_var.get().strip().replace(",", "."))
+                except ValueError:
+                    messagebox.showwarning("Uyarı", "Önizleme başlangıç saniyesi sayısal olmalı!")
+                    return
+                if start_sec < 0:
+                    start_sec = 0.0
+                if duration > 1.0 and start_sec > duration - 1.0:
+                    start_sec = max(0.0, duration - 10.0)
+            else:
+                start_sec = 0.0
+
+            self._log(f"🎧 Önizleme: {t_label} ({start_sec:.0f}. sn'den 10 sn)")
+
+            def _ffplay_thread(offset_sec):
+                tmp_wav = os.path.join(tempfile.gettempdir(), f"preview_{si}_{uuid.uuid4().hex[:8]}.wav")
                 try:
                     subprocess.run([
                         "ffmpeg", "-y", "-v", "quiet",
+                        "-ss", f"{offset_sec:.2f}",
                         "-i", mkv, "-map", f"0:a:{si}",
                         "-t", "10", "-ac", "1", "-f", "wav", tmp_wav
-                    ])
+                    ], check=True)
                     subprocess.run([
                         "ffplay", "-v", "quiet", "-autoexit",
-                        "-window_title", "Önizleme (Kapatmak için ESC)",
+                        "-window_title", f"Önizleme @{offset_sec:.0f}s (Kapatmak için ESC)",
                         "-x", "300", "-y", "100", tmp_wav
                     ])
-                    os.remove(tmp_wav)
                 except Exception:
                     pass
-            threading.Thread(target=_ffplay_thread, daemon=True).start()
+                finally:
+                    try:
+                        if os.path.exists(tmp_wav):
+                            os.remove(tmp_wav)
+                    except Exception:
+                        pass
+            threading.Thread(target=_ffplay_thread, args=(start_sec,), daemon=True).start()
 
         play_btn = tk.Button(row_frame, text="🎧 Dinle",
                              font=("Segoe UI", 8, "bold"),
@@ -774,6 +835,7 @@ class VadApp:
         self._log("Track'ler taranıyor...")
         try:
             self.tracks = get_audio_tracks(path)
+            self._video_duration = get_video_duration(path)
             labels = [t["label"] for t in self.tracks]
 
             for i, row in enumerate(self.track_rows):
