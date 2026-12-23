@@ -162,6 +162,27 @@ def calculate_clip_energy(wav_path, start_sec, end_sec):
         return 0.0
 
 
+def compute_energy_threshold(energies, slider_val, mode="fixed"):
+    """Enerji eşiğini sabit RMS veya adaptif yüzdelik (percentile) olarak hesaplar."""
+    if mode != "percentile":
+        return slider_val / 1000.0
+    if not energies:
+        return 0.0
+    p = max(0.0, min(100.0, float(slider_val)))
+    sorted_e = sorted(energies)
+    if len(sorted_e) == 1:
+        return sorted_e[0] if p < 100.0 else sorted_e[0] + 1e-9
+    if p >= 100.0:
+        return sorted_e[-1] + 1e-9
+    idx = (len(sorted_e) - 1) * (p / 100.0)
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return sorted_e[lo]
+    frac = idx - lo
+    return sorted_e[lo] + (sorted_e[hi] - sorted_e[lo]) * frac
+
+
 def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
                  energy_threshold=0.02, do_grey=True, delete_low_energy=False):
     """DaVinci Resolve için FCPXML timeline üretir."""
@@ -318,7 +339,7 @@ class VadApp:
     def __init__(self, root):
         self.root = root
         self.root.title("AutoCutter v3.0")
-        self.root.geometry("820x780")
+        self.root.geometry("840x860")
         self.root.configure(bg="#1a1a2e")
         self.root.resizable(False, False)
 
@@ -436,6 +457,29 @@ class VadApp:
                        activebackground="#16213e", activeforeground="#fff", command=self._update_action_desc)
         self.rb_delete.pack(side="left")
 
+        # Eşik Modu (Sabit RMS / Adaptif Yüzdelik)
+        self.energy_mode_var = tk.StringVar(value="fixed")
+        mode_row = tk.Frame(grey_frame, bg="#16213e")
+        mode_row.pack(fill="x", pady=(0, 4))
+
+        tk.Label(mode_row, text="Eşik Modu:",
+                 font=("Segoe UI", 9), bg="#16213e", fg="#aaa",
+                 width=18, anchor="w").pack(side="left")
+
+        self.rb_mode_fixed = tk.Radiobutton(
+            mode_row, text="Sabit RMS", variable=self.energy_mode_var, value="fixed",
+            bg="#16213e", fg="#fff", selectcolor="#0f3460", font=("Segoe UI", 9),
+            activebackground="#16213e", activeforeground="#fff",
+            command=self._update_energy_mode_ui)
+        self.rb_mode_fixed.pack(side="left", padx=(0, 15))
+
+        self.rb_mode_pct = tk.Radiobutton(
+            mode_row, text="Adaptif Yüzdelik (en sessiz %X)", variable=self.energy_mode_var, value="percentile",
+            bg="#16213e", fg="#4ecca3", selectcolor="#0f3460", font=("Segoe UI", 9),
+            activebackground="#16213e", activeforeground="#4ecca3",
+            command=self._update_energy_mode_ui)
+        self.rb_mode_pct.pack(side="left")
+
         # Hassasiyet slider
         slider_row = tk.Frame(grey_frame, bg="#16213e")
         slider_row.pack(fill="x")
@@ -448,25 +492,27 @@ class VadApp:
             slider_row,
             from_=1, to=100,
             orient="horizontal",
-            length=300,
+            length=260,
             bg="#16213e", fg="#4ecca3",
             troughcolor="#0f3460",
             highlightthickness=0,
             font=("Segoe UI", 8),
             command=self._update_slider_label
         )
-        self.energy_slider.set(20)   # Varsayılan: %20 eşik
+        self.energy_slider.set(20)   # Varsayılan: 20 (RMS 0.020 veya %20)
         self.energy_slider.pack(side="left", padx=(0, 10))
 
         self.slider_label = tk.Label(slider_row,
-                                     text="20 / 100",
+                                     text="20 / 100 (RMS 0.020)",
                                      font=("Segoe UI", 9),
-                                     bg="#16213e", fg="#e94560")
+                                     bg="#16213e", fg="#e94560",
+                                     width=20, anchor="w")
         self.slider_label.pack(side="left")
 
-        tk.Label(slider_row,
-                 text="← Sadece çok sessizler | Daha geniş işaretleme →",
-                 font=("Segoe UI", 7), bg="#16213e", fg="#444").pack(side="left", padx=10)
+        self.slider_hint = tk.Label(slider_row,
+                 text="← Daha sessiz | Daha geniş →",
+                 font=("Segoe UI", 7), bg="#16213e", fg="#444")
+        self.slider_hint.pack(side="left", padx=6)
 
         # Başlat
         self.btn = tk.Button(self.root,
@@ -497,7 +543,21 @@ class VadApp:
         self.log.pack(fill="both", expand=True)
 
     def _update_slider_label(self, val):
-        self.slider_label.config(text=f"{val} / 100")
+        try:
+            v = int(float(val))
+        except (ValueError, TypeError):
+            v = self.energy_slider.get()
+        if hasattr(self, "energy_mode_var") and self.energy_mode_var.get() == "percentile":
+            self.slider_label.config(text=f"En sessiz %{v}")
+        else:
+            self.slider_label.config(text=f"{v} / 100 (RMS {v/1000.0:.3f})")
+
+    def _update_energy_mode_ui(self):
+        self._update_slider_label(self.energy_slider.get())
+        if self.energy_mode_var.get() == "percentile":
+            self.slider_hint.config(text="← Az klip | Çok klip →")
+        else:
+            self.slider_hint.config(text="← Daha sessiz | Daha geniş →")
 
     def _update_action_desc(self):
         if self.action_var.get() == "marker":
@@ -514,6 +574,8 @@ class VadApp:
         self.energy_slider.config(state=state)
         self.rb_marker.config(state=state)
         self.rb_delete.config(state=state)
+        self.rb_mode_fixed.config(state=state)
+        self.rb_mode_pct.config(state=state)
 
     def _show_info(self):
         info_text = (
@@ -701,9 +763,8 @@ class VadApp:
 
         do_grey = self.grey_var.get()
         delete_low = (self.action_var.get() == "delete")
-        # Slider 1-100 arası → 0.001 - 0.10 arası RMS normalize eşiğine çevir
-        slider_val     = self.energy_slider.get()
-        energy_thresh  = slider_val / 1000.0   # 20 → 0.020
+        energy_mode = self.energy_mode_var.get()
+        slider_val  = self.energy_slider.get()
 
         output = filedialog.asksaveasfilename(
             title="FCPXML dosyasını kaydet",
@@ -719,12 +780,12 @@ class VadApp:
         thread = threading.Thread(
             target=self._run,
             args=(mkv, selected_channels, output, fps, margin, thresh,
-                  do_grey, energy_thresh, delete_low),
+                  do_grey, slider_val, energy_mode, delete_low),
             daemon=True)
         thread.start()
 
     def _run(self, mkv, selected_channels, output, fps, margin, thresh,
-             do_grey, energy_thresh, delete_low):
+             do_grey, slider_val, energy_mode, delete_low):
         tmp_dir = tempfile.mkdtemp()
 
         def upd(msg, color="#f5a623"):
@@ -807,6 +868,7 @@ class VadApp:
             # ── Enerji Analizi ──────────────────────────────────────────────
             energies = []
             grey_count = 0
+            energy_thresh = compute_energy_threshold([], slider_val, "fixed")
 
             if do_grey and channel_wavs and len(merged) > 0:
                 upd("🔎 Klip enerjileri analiz ediliyor (marker işaretleme)...")
@@ -821,9 +883,14 @@ class VadApp:
                             if e > max_energy:
                                 max_energy = e
                     energies.append(max_energy)
-                    if max_energy < energy_thresh:
-                        grey_count += 1
 
+                energy_thresh = compute_energy_threshold(energies, slider_val, energy_mode)
+                grey_count = sum(1 for e in energies if e < energy_thresh)
+
+                if energy_mode == "percentile":
+                    upd(f"  → Adaptif eşik (en sessiz %{slider_val}): RMS {energy_thresh:.4f}")
+                else:
+                    upd(f"  → Sabit eşik: RMS {energy_thresh:.4f}")
                 upd(f"  → {grey_count} klip 'düşük enerji' olarak işaretlendi (Mavi Marker)")
                 upd(f"  → {len(merged) - grey_count} klip normal (işaretsiz) kalacak")
             else:
