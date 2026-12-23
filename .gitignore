@@ -34,3 +34,4 @@ env/
 *.edl
 *.fcpxml
 main_backup.py
+accounts_backup.json
