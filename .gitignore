@@ -35,3 +35,4 @@ env/
 *.fcpxml
 main_backup.py
 accounts_backup.json
+GEMINI.md
