@@ -1,14 +1,14 @@
 """
-AutoCutter v2.0
+AutoCutter v3.0
 --------------------------------
 MKV dosyasından track'leri otomatik ayırır,
 Silero VAD ile konuşma anlarını tespit eder,
-DaVinci Resolve için FCPXML timeline üretir.
-Düşük enerjili (sıkıcı) klipler FCPXML'de gri renk ile işaretlenir.
+DaVinci Resolve için FCPXML ve EDL timeline üretir.
+Düşük enerjili (sıkıcı) klipler FCPXML/EDL'de mavi marker ile işaretlenir veya silinir.
 
 Kurulum (bir kez):
     pip install torch torchaudio==2.8.0
-    ffmpeg PATH'te olmalı
+    ffmpeg, ffprobe ve ffplay PATH'te olmalı
 """
 
 import tkinter as tk
@@ -19,12 +19,18 @@ import sys
 import subprocess
 import json
 import tempfile
+import shutil
 import math
 import wave
 import struct
 import uuid
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
+import warnings
+
+# TorchAudio ve Silero VAD deprecation uyarılarını konsoldan gizle
+warnings.filterwarnings("ignore", category=UserWarning)
 
 
 def check_dependencies():
@@ -37,10 +43,11 @@ def check_dependencies():
         import torchaudio
     except ImportError:
         missing.append("torchaudio")
-    try:
-        subprocess.run(["ffmpeg", "-version"], capture_output=True, check=True)
-    except Exception:
-        missing.append("ffmpeg (PATH'e ekli değil)")
+    for tool in ("ffmpeg", "ffprobe", "ffplay"):
+        try:
+            subprocess.run([tool, "-version"], capture_output=True, check=True)
+        except Exception:
+            missing.append(f"{tool} (PATH'e ekli değil)")
     return missing
 
 
@@ -158,7 +165,6 @@ def calculate_clip_energy(wav_path, start_sec, end_sec):
 def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
                  energy_threshold=0.02, do_grey=True, delete_low_energy=False):
     """DaVinci Resolve için FCPXML timeline üretir."""
-    from urllib.parse import quote
     clip_name = os.path.basename(video_path)
     fps_int = int(fps)
     if fps_int <= 0:
@@ -206,7 +212,8 @@ def write_fcpxml(intervals, energies, video_path, output_path, fps=60,
         hasVideo="1", hasAudio="1" if audio_streams else "0",
         audioSources=str(len(audio_streams)),
         audioChannels=str(audio_channels), audioRate="48000")
-    media_uri = "file://localhost/" + os.path.abspath(video_path).replace("\\", "/")
+    abs_posix_path = os.path.abspath(video_path).replace("\\", "/")
+    media_uri = "file://localhost/" + quote(abs_posix_path, safe="/:")
     ET.SubElement(asset, "media-rep", kind="original-media", src=media_uri)
 
     library = ET.SubElement(root, "library")
@@ -268,22 +275,24 @@ def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_t
     clip_name = os.path.basename(video_filename)
     record_tc = 0.0
     markers = []
+    event_idx = 0
     
     with open(output_path, "w", encoding="utf-8") as f:
         f.write("TITLE: AutoCutter\n")
         f.write("FCM: NON-DROP FRAME\n\n")
-        for i, ((start, end), energy) in enumerate(zip(intervals, energies), 1):
+        for (start, end), energy in zip(intervals, energies):
             if do_grey and delete_low_energy and energy < energy_threshold:
                 continue
                 
             duration = end - start
             if duration <= 0:
                 continue
+            event_idx += 1
             src_in  = format_tc(start, fps)
             src_out = format_tc(end,   fps)
             rec_in  = format_tc(record_tc, fps)
             rec_out = format_tc(record_tc + duration, fps)
-            f.write(f"{i:03d}  AX       B     C        "
+            f.write(f"{event_idx:03d}  AX       B     C        "
                     f"{src_in} {src_out} {rec_in} {rec_out}\n")
             f.write(f"* FROM CLIP NAME: {clip_name}\n\n")
             
@@ -293,7 +302,10 @@ def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_t
             record_tc += duration
 
     if do_grey and not delete_low_energy and markers:
-        marker_path = output_path.replace(".edl", "_MARKERS.edl")
+        if output_path.lower().endswith(".edl"):
+            marker_path = output_path[:-4] + "_MARKERS.edl"
+        else:
+            marker_path = output_path + "_MARKERS.edl"
         with open(marker_path, "w", encoding="utf-8") as fm:
             fm.write("TITLE: AutoCutter_Markers\n")
             fm.write("FCM: NON-DROP FRAME\n\n")
@@ -305,7 +317,7 @@ def write_edl(intervals, energies, video_filename, output_path, fps=60, energy_t
 class VadApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("AutoCutter v2.0")
+        self.root.title("AutoCutter v3.0")
         self.root.geometry("820x780")
         self.root.configure(bg="#1a1a2e")
         self.root.resizable(False, False)
@@ -327,7 +339,7 @@ class VadApp:
         header_frame = tk.Frame(self.root, bg="#1a1a2e")
         header_frame.pack(fill="x", pady=(18, 2), padx=20)
 
-        tk.Label(header_frame, text="🎬 AutoCutter v2.0",
+        tk.Label(header_frame, text="🎬 AutoCutter v3.0",
                  font=("Segoe UI", 16, "bold"),
                  bg="#1a1a2e", fg="#e94560").pack(side="left")
 
@@ -489,9 +501,13 @@ class VadApp:
 
     def _update_action_desc(self):
         if self.action_var.get() == "marker":
-            self.grey_desc.config(text="Düşük enerjili kliplere DaVinci'de 🔘 MAVİ MARKER atılır.\nElemeyi kendiniz yaparsınız; hiçbir şey silinmez.")
+            self.grey_desc.config(
+                text="Düşük enerjili kliplere DaVinci'de 🔘 MAVİ MARKER atılır.\nElemeyi kendiniz yaparsınız; hiçbir şey silinmez.",
+                fg="#666")
         else:
-            self.grey_desc.config(text="Düşük enerjili klipler FCPXML timeline'ına eklenmez.\nTimeline'da sadece diğer klipler kalır.", fg="#e94560")
+            self.grey_desc.config(
+                text="Düşük enerjili klipler FCPXML timeline'ına eklenmez.\nTimeline'da sadece diğer klipler kalır.",
+                fg="#e94560")
 
     def _toggle_grey_ui(self):
         state = "normal" if self.grey_var.get() else "disabled"
@@ -684,6 +700,7 @@ class VadApp:
             return
 
         do_grey = self.grey_var.get()
+        delete_low = (self.action_var.get() == "delete")
         # Slider 1-100 arası → 0.001 - 0.10 arası RMS normalize eşiğine çevir
         slider_val     = self.energy_slider.get()
         energy_thresh  = slider_val / 1000.0   # 20 → 0.020
@@ -702,12 +719,12 @@ class VadApp:
         thread = threading.Thread(
             target=self._run,
             args=(mkv, selected_channels, output, fps, margin, thresh,
-                  do_grey, energy_thresh),
+                  do_grey, energy_thresh, delete_low),
             daemon=True)
         thread.start()
 
     def _run(self, mkv, selected_channels, output, fps, margin, thresh,
-             do_grey, energy_thresh):
+             do_grey, energy_thresh, delete_low):
         tmp_dir = tempfile.mkdtemp()
 
         def upd(msg, color="#f5a623"):
@@ -754,15 +771,13 @@ class VadApp:
             (get_speech_timestamps, _, read_audio, _, _) = utils
 
             all_ts         = []
-            files_to_delete = []
             # VAD analizi için kullanılan WAV dosyalarını sakla (enerji hesabı için)
             channel_wavs   = []
 
-            for ch in selected_channels:
+            for i, ch in enumerate(selected_channels):
                 ch_name  = ch["name"]
                 si       = ch["stream_index"]
-                wav_path = os.path.join(tmp_dir, f"{ch_name}_temp.wav")
-                files_to_delete.append(wav_path)
+                wav_path = os.path.join(tmp_dir, f"ch_{i}_stream_{si}.wav")
                 channel_wavs.append(wav_path)
 
                 upd(f"'{ch_name}' track ayıklanıyor (ffmpeg)...")
@@ -817,7 +832,6 @@ class VadApp:
 
             # ── Çıktı Dosyaları ──────────────────────────────────────────────
             upd("Timeline dosyaları oluşturuluyor (FCPXML + EDL)...")
-            delete_low = (self.action_var.get() == "delete")
             write_fcpxml(merged, energies, mkv, output, fps=fps,
                          energy_threshold=energy_thresh, do_grey=do_grey,
                          delete_low_energy=delete_low)
@@ -828,13 +842,7 @@ class VadApp:
                       energy_threshold=energy_thresh, do_grey=do_grey,
                       delete_low_energy=delete_low)
 
-            for f in files_to_delete:
-                try:
-                    os.remove(f)
-                except Exception:
-                    pass
-
-            self.root.after(0, lambda: self._done(output, grey_count, len(merged)))
+            self.root.after(0, lambda: self._done(output, grey_count, len(merged), do_grey and delete_low))
 
         except Exception as e:
             import traceback
@@ -842,11 +850,12 @@ class VadApp:
             err_msg = str(e)
             print(f"Hata detayı:\n{tb}")
             self.root.after(0, lambda m=err_msg, t=tb: self._error(m, t))
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    def _done(self, output, grey_count, total_count):
+    def _done(self, output, grey_count, total_count, is_delete=False):
         self.progress.stop()
         self.btn.config(state="normal")
-        is_delete = self.action_var.get() == "delete" and self.grey_var.get()
         shown_count = total_count - grey_count if is_delete else total_count
 
         if is_delete:
