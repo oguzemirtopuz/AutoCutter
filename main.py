@@ -33,6 +33,38 @@ import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 
 
+# Hazır kullanım profilleri
+PRESETS = {
+    "Rocket League": {
+        "fps": "60",
+        "margin": "0.4",
+        "thresh": "0.4",
+        "energy_mode": "fixed",
+        "energy_slider": 14,
+        "grey": True,
+        "action": "marker",
+    },
+    "Minecraft": {
+        "fps": "60",
+        "margin": "0.6",
+        "thresh": "0.35",
+        "energy_mode": "fixed",
+        "energy_slider": 8,
+        "grey": True,
+        "action": "marker",
+    },
+    "Podcast / Sohbet": {
+        "fps": "30",
+        "margin": "0.35",
+        "thresh": "0.45",
+        "energy_mode": "percentile",
+        "energy_slider": 15,
+        "grey": True,
+        "action": "marker",
+    },
+}
+
+
 def check_dependencies():
     missing = []
     try:
@@ -413,6 +445,21 @@ class VadApp:
         # Parametreler
         param_frame = tk.Frame(self.root, bg="#16213e", pady=10, padx=18)
         param_frame.pack(fill="x", padx=20, pady=(8, 0))
+
+        preset_row = tk.Frame(param_frame, bg="#16213e")
+        preset_row.pack(fill="x", pady=(0, 8))
+        tk.Label(preset_row, text="Hazır Profil:", font=("Segoe UI", 9, "bold"),
+                 bg="#16213e", fg="#4ecca3", width=18, anchor="w").pack(side="left")
+        for preset_name in PRESETS:
+            tk.Button(
+                preset_row, text=preset_name,
+                font=("Segoe UI", 8, "bold"),
+                bg="#0f3460", fg="white", relief="flat",
+                padx=10, pady=3, cursor="hand2",
+                activebackground="#4ecca3", activeforeground="black",
+                command=lambda name=preset_name: self._apply_preset(name)
+            ).pack(side="left", padx=(0, 8))
+
         self._param(param_frame, "Video FPS:",     self.fps_var,    "60")
         self._param(param_frame, "Margin (sn):",   self.margin_var, "0.5")
         self._param(param_frame, "VAD Threshold:", self.thresh_var, "0.4")
@@ -541,6 +588,28 @@ class VadApp:
                                              bg="#16213e", fg="#ccc",
                                              relief="flat", height=8)
         self.log.pack(fill="both", expand=True)
+
+    def _apply_preset(self, preset_name):
+        preset = PRESETS.get(preset_name)
+        if not preset:
+            return
+        self.fps_var.set(preset["fps"])
+        self.margin_var.set(preset["margin"])
+        self.thresh_var.set(preset["thresh"])
+        self.grey_var.set(preset["grey"])
+        self.action_var.set(preset["action"])
+        self.energy_mode_var.set(preset["energy_mode"])
+        self.energy_slider.set(preset["energy_slider"])
+        self._toggle_grey_ui()
+        self._update_action_desc()
+        self._update_energy_mode_ui()
+        self._log(
+            f"🎛 Profil uygulandı: {preset_name} "
+            f"(FPS={preset['fps']}, Margin={preset['margin']}, "
+            f"VAD={preset['thresh']}, Mod={preset['energy_mode']}, "
+            f"Eşik={preset['energy_slider']})"
+        )
+        self._set_status(f"Profil yüklendi: {preset_name}", "#4ecca3")
 
     def _update_slider_label(self, val):
         try:
