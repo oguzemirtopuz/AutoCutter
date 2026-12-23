@@ -12,7 +12,7 @@ Kurulum (bir kez):
 """
 
 import tkinter as tk
-from tkinter import filedialog, scrolledtext, ttk, messagebox
+from tkinter import filedialog, scrolledtext, ttk, messagebox, simpledialog
 import threading
 import os
 import sys
@@ -63,6 +63,30 @@ PRESETS = {
         "action": "marker",
     },
 }
+
+
+# Kullanıcı profillerinin saklanacağı JSON dosyası
+USER_PRESETS_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "user_presets.json"
+)
+
+
+def load_user_presets():
+    """Kullanıcının kaydettiği özel profilleri JSON dosyasından okur."""
+    if not os.path.exists(USER_PRESETS_FILE):
+        return {}
+    try:
+        with open(USER_PRESETS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_user_presets(presets):
+    """Kullanıcının özel profillerini JSON dosyasına yazar."""
+    with open(USER_PRESETS_FILE, "w", encoding="utf-8") as f:
+        json.dump(presets, f, ensure_ascii=False, indent=2)
 
 
 def check_dependencies():
@@ -404,6 +428,10 @@ class VadApp:
         # Track rows: list of dicts {frame, name_var, track_var, combo}
         self.track_rows  = []
 
+        # Özel kullanıcı profilleri
+        self.user_presets = load_user_presets()
+        self.preset_var = tk.StringVar(value=next(iter(PRESETS), ""))
+
         self._build_ui()
 
     def _build_ui(self):
@@ -484,17 +512,40 @@ class VadApp:
 
         preset_row = tk.Frame(param_frame, bg="#16213e")
         preset_row.pack(fill="x", pady=(0, 8))
-        tk.Label(preset_row, text="Hazır Profil:", font=("Segoe UI", 9, "bold"),
+        tk.Label(preset_row, text="Profil:", font=("Segoe UI", 9, "bold"),
                  bg="#16213e", fg="#4ecca3", width=18, anchor="w").pack(side="left")
-        for preset_name in PRESETS:
-            tk.Button(
-                preset_row, text=preset_name,
-                font=("Segoe UI", 8, "bold"),
-                bg="#0f3460", fg="white", relief="flat",
-                padx=10, pady=3, cursor="hand2",
-                activebackground="#4ecca3", activeforeground="black",
-                command=lambda name=preset_name: self._apply_preset(name)
-            ).pack(side="left", padx=(0, 8))
+        self.preset_combo = ttk.Combobox(
+            preset_row, textvariable=self.preset_var,
+            state="readonly", width=24, font=("Segoe UI", 9))
+        self.preset_combo.pack(side="left", padx=(0, 8))
+        self.preset_combo.bind("<<ComboboxSelected>>",
+                               lambda _e: self._apply_preset(self.preset_var.get()))
+        self._refresh_preset_combo()
+
+        tk.Button(
+            preset_row, text="Uygula",
+            font=("Segoe UI", 8, "bold"),
+            bg="#0f3460", fg="white", relief="flat",
+            padx=10, pady=3, cursor="hand2",
+            activebackground="#4ecca3", activeforeground="black",
+            command=lambda: self._apply_preset(self.preset_var.get())
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            preset_row, text="+ Kaydet / Güncelle",
+            font=("Segoe UI", 8, "bold"),
+            bg="#4ecca3", fg="black", relief="flat",
+            padx=10, pady=3, cursor="hand2",
+            command=self._save_current_preset
+        ).pack(side="left", padx=(0, 6))
+
+        tk.Button(
+            preset_row, text="Sil",
+            font=("Segoe UI", 8, "bold"),
+            bg="#e94560", fg="white", relief="flat",
+            padx=10, pady=3, cursor="hand2",
+            command=self._delete_current_preset
+        ).pack(side="left")
 
         self._param(param_frame, "Video FPS:",     self.fps_var,    "60")
         self._param(param_frame, "Margin (sn):",   self.margin_var, "0.5")
@@ -625,17 +676,31 @@ class VadApp:
                                              relief="flat", height=8)
         self.log.pack(fill="both", expand=True)
 
+    def _get_all_presets(self):
+        all_p = dict(PRESETS)
+        all_p.update(self.user_presets)
+        return all_p
+
+    def _refresh_preset_combo(self, select_name=None):
+        names = list(self._get_all_presets().keys())
+        self.preset_combo["values"] = names
+        if select_name and select_name in names:
+            self.preset_var.set(select_name)
+        elif self.preset_var.get() not in names and names:
+            self.preset_var.set(names[0])
+
     def _apply_preset(self, preset_name):
-        preset = PRESETS.get(preset_name)
+        preset = self._get_all_presets().get(preset_name)
         if not preset:
             return
-        self.fps_var.set(preset["fps"])
-        self.margin_var.set(preset["margin"])
-        self.thresh_var.set(preset["thresh"])
-        self.grey_var.set(preset["grey"])
+        self.preset_var.set(preset_name)
+        self.fps_var.set(str(preset["fps"]))
+        self.margin_var.set(str(preset["margin"]))
+        self.thresh_var.set(str(preset["thresh"]))
+        self.grey_var.set(bool(preset["grey"]))
         self.action_var.set(preset["action"])
         self.energy_mode_var.set(preset["energy_mode"])
-        self.energy_slider.set(preset["energy_slider"])
+        self.energy_slider.set(int(preset["energy_slider"]))
         self._toggle_grey_ui()
         self._update_action_desc()
         self._update_energy_mode_ui()
@@ -646,6 +711,75 @@ class VadApp:
             f"Eşik={preset['energy_slider']})"
         )
         self._set_status(f"Profil yüklendi: {preset_name}", "#4ecca3")
+
+    def _save_current_preset(self):
+        # Mevcut değerlerin geçerli olup olmadığını kontrol et
+        try:
+            fps = int(self.fps_var.get().strip())
+            margin = float(self.margin_var.get().strip().replace(",", "."))
+            thresh = float(self.thresh_var.get().strip().replace(",", "."))
+        except ValueError:
+            messagebox.showerror("Hata", "Profili kaydetmeden önce FPS, Margin ve VAD Threshold sayısal olmalıdır!")
+            return
+
+        current = self.preset_var.get()
+        initial = current if current in self.user_presets else ""
+        name = simpledialog.askstring(
+            "Profil Kaydet",
+            "Profil adını girin:\n(Aynı isimde özel profil varsa güncellenir)",
+            initialvalue=initial,
+            parent=self.root
+        )
+        if not name:
+            return
+        name = name.strip()
+        if not name:
+            return
+        if name in PRESETS:
+            messagebox.showwarning(
+                "Uyarı",
+                f"'{name}' varsayılan bir profildir ve üzerine yazılamaz.\nLütfen farklı bir isim girin."
+            )
+            return
+
+        preset_data = {
+            "fps": str(fps),
+            "margin": str(margin),
+            "thresh": str(thresh),
+            "energy_mode": self.energy_mode_var.get(),
+            "energy_slider": int(self.energy_slider.get()),
+            "grey": bool(self.grey_var.get()),
+            "action": self.action_var.get(),
+        }
+        self.user_presets[name] = preset_data
+        try:
+            save_user_presets(self.user_presets)
+        except Exception as e:
+            messagebox.showerror("Hata", f"Profil kaydedilemedi:\n{e}")
+            return
+
+        self._refresh_preset_combo(select_name=name)
+        self._log(f"💾 Özel profil kaydedildi: {name}")
+        self._set_status(f"Profil kaydedildi: {name}", "#4ecca3")
+
+    def _delete_current_preset(self):
+        name = self.preset_var.get()
+        if name in PRESETS:
+            messagebox.showwarning("Uyarı", "Varsayılan profiller silinemez.")
+            return
+        if name not in self.user_presets:
+            return
+        if not messagebox.askyesno("Profil Sil", f"'{name}' profilini silmek istediğinize emin misiniz?"):
+            return
+        del self.user_presets[name]
+        try:
+            save_user_presets(self.user_presets)
+        except Exception as e:
+            messagebox.showerror("Hata", f"Profil silinemedi:\n{e}")
+            return
+        self._refresh_preset_combo()
+        self._log(f"🗑️ Özel profil silindi: {name}")
+        self._set_status(f"Profil silindi: {name}", "#f5a623")
 
     def _update_slider_label(self, val):
         try:
